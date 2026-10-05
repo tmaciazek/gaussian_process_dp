@@ -58,9 +58,6 @@ FPR_TO_INDEX = {
 # Non-private TPR used in the original L plot at FPR=0.1.
 NONPRIVATE_TPR_DEFAULT = 0.5039
 
-# Preserve the original special treatment of the L=2 error bar.
-STD_SCALE_OVERRIDES = {5: 0.5}
-
 
 # -----------------------------------------------------------------------------
 # DP accounting
@@ -428,7 +425,6 @@ def plot_lira_and_epsilon_vs_L(
             sigma_style="one_decimal",
         )
         mean, std = excess_tpr_summary(results, fpr=fpr)
-        std *= STD_SCALE_OVERRIDES.get(int(L), 1.0)
         means.append(mean)
         stds.append(std)
 

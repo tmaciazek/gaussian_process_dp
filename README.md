@@ -16,7 +16,7 @@ python plot_lmax_contours.py --epsilon-budget 10.0
 
 Example: to recreate the LiRA attack results for $r=0.1$, $\sigma=0.5$ and $L=3$ posterior draws run the following command:
 ```
-python lira_fhat_vhat_latent_gmm_exp1d_logv.py \
+python lira_fhat_vhat_latent_gmm_exp1d.py \
   --n 10 \
   --ell 1 \
   --r 0.1 \

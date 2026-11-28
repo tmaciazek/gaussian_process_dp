@@ -124,7 +124,7 @@ Use --device gpu for faster calculation on GPU or --device mps for faster calcul
 
 Then, apply those hyperparameters to find the excursion set for 2018 data as follows:
 ```
-python fit_hexbin_gp_excursion_london_private_json.py \
+python fit_transactions_gp_excursion_london_private_json.py \
   --ppd pp-2018.csv \
   --postcode-lookup NSPL.csv \
   --threshold 13.0 \

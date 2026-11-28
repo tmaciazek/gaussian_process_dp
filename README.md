@@ -86,6 +86,11 @@ python fit_transactions_gp_excursion_london_private_json.py \
   --path-grid-size 60 \
   --path-seed 0
 ```
+To reproduce the DP-SVGP baselines, run
+```
+python run_honkela_melkas_exp1d.py --calibrate dp-svgp --m-xi 0.5 --n-inducing 10 --n-train 400 --n-public 100 --out dp_tuned.json
+```
+
 To reproduce the public-grid baseline, run
 ```
 plot_london_dp_transaction_sums.py \

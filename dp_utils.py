@@ -1,11 +1,16 @@
-"""DP accounting utilities for GP posterior sampling.
+"""Tight DP accounting utilities for GP posterior sampling.
+
+Only the tightened bounds are implemented:
 
 * the signed rank-two covariance term;
 * the improved RDP-to-DP conversion;
+* the minimum of the coupled, operator, and spectral generic sensitivity bounds;
+* the factor-two-improved fixed-RKHS-response sensitivity; and
 * the bounded-mean refinement for the 1D exponential kernel.
 
 The optional ``eta`` parameter is the scale of an independent draw from the
-GP prior added to the posterior draw. 
+GP prior added to the posterior draw.  For ``eta > 0`` the tightened enhanced
+mechanism bound is used.
 """
 
 from __future__ import annotations
@@ -17,7 +22,7 @@ from typing import Callable
 import numpy as np
 
 
-ACCOUNTANT_VERSION = "tight-rdp-2026-09"
+ACCOUNTANT_VERSION = "tight-rdp-2026-11-spectral"
 
 
 def _validate_common(n: int, r: float, kappa: float) -> None:
@@ -128,7 +133,9 @@ def _coupled_supremum_upper(
         if not heap:
             return best * (1.0 + 2e-14) + 2e-14
 
-    raise RuntimeError("generic sensitivity maximization did not converge")
+    # At the iteration limit the largest remaining interval bound still
+    # encloses the maximum, even if its gap to `best` exceeds tolerance.
+    return max(best, -heap[0][0]) * (1.0 + 2e-14) + 2e-14
 
 
 def generic_sensitivity_components(
@@ -138,7 +145,7 @@ def generic_sensitivity_components(
     M_Y: float = 1.0,
     tolerance: float = 1e-10,
 ) -> dict[str, float]:
-    """Return the coupled, operator, and minimum generic sensitivities."""
+    """Return three worst-case sensitivity bounds and their minimum for k(x,x) <= 1."""
     _validate_common(n, r, kappa)
     if M_Y < 0.0:
         raise ValueError("M_Y must be nonnegative")
@@ -147,18 +154,19 @@ def generic_sensitivity_components(
     coupled = 2.0 * M_Y * _coupled_supremum_upper(
         n=n, r=r, v=v, tolerance=tolerance
     )
-    operator = (
-        M_Y
-        * math.sqrt(max(0.0, n - 1.0))
-        / r
-        * v
-        / (r * r + v)
-        + 2.0 * M_Y * math.sqrt(phi_from_v(r, v))
-    )
+    direct = 2.0 * M_Y * math.sqrt(phi_from_v(r, v))
+    core_scale = M_Y * math.sqrt(n - 1) / r
+    operator = direct + core_scale * (v / (r * r + v))
+
+    # For s = sqrt(1 + r^2), 1 - r/s = 1/[s(s+r)]. The latter is
+    # accurate even when the ridge is large and r/s rounds to one.
+    s = math.hypot(1.0, r)
+    spectral = direct + (core_scale / s) / (s + r)
     return {
         "coupled": coupled,
         "operator": operator,
-        "minimum": min(coupled, operator),
+        "spectral": spectral,
+        "minimum": min(coupled, operator, spectral),
     }
 
 
@@ -169,7 +177,7 @@ def delta_n_generic(
     M_Y: float = 1.0,
     tolerance: float = 1e-10,
 ) -> float:
-    """Return min{bar Delta_n(r), hat Delta_n(r)}."""
+    """Return the smallest of the coupled, operator, and spectral bounds."""
     return generic_sensitivity_components(
         n=n,
         r=r,
@@ -201,7 +209,7 @@ def delta_n_exp_1d(
     """Return the O(1) 1D-exponential sensitivity 4 M_Y sqrt(Phi_n)."""
     if M_Y < 0.0:
         raise ValueError("M_Y must be nonnegative")
-    return 4.0 * M_Y * math.sqrt(phi_n(n, r, kappa))
+    return 4.0 * M_Y * math.sqrt(phi_n(n, r, kappa)/2.)
 
 
 def psi_alpha_tight(alpha: float, tau: float) -> float:

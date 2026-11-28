@@ -1,21 +1,38 @@
 import argparse
 import json
+import math
 import os
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from typing import Optional
 
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
-from scipy.linalg import cho_factor, cho_solve
+from scipy.linalg import cho_factor, eigh, solve_triangular
 from scipy.ndimage import gaussian_filter
+from scipy.spatial.distance import cdist
 from scipy.special import ndtr
 
 from synthetic_pollution_utils import (
     sample_latent_pollution_fields,
     make_unit_square_grid,
 )
-from dp_utils import epsilon_for_delta_exp_kernel_unit_square
+import dp_utils
+
+
+REQUIRED_DP_ACCOUNTANT_VERSION = "tight-rdp-2026-11-spectral"
+DP_MODEL = "generic"
+DP_ETA = 0.0
+DP_KAPPA_FORMULA = "exp(-sqrt(2)/ell)"
+
+if getattr(dp_utils, "ACCOUNTANT_VERSION", None) != REQUIRED_DP_ACCOUNTANT_VERSION:
+    raise ImportError(
+        "This script requires the tightened dp_utils.py accountant "
+        f"({REQUIRED_DP_ACCOUNTANT_VERSION!r}); found "
+        f"{getattr(dp_utils, 'ACCOUNTANT_VERSION', None)!r}. Put the current "
+        "dp_utils.py beside this script (or on PYTHONPATH)."
+    )
 
 
 # ---------------------------------------------------------------------
@@ -27,16 +44,7 @@ def pairwise_distances(X, Z):
     """
     Euclidean pairwise distances between X and Z.
     """
-    X = np.asarray(X)
-    Z = np.asarray(Z)
-
-    X_norm = np.sum(X**2, axis=1)[:, None]
-    Z_norm = np.sum(Z**2, axis=1)[None, :]
-
-    D2 = X_norm + Z_norm - 2.0 * X @ Z.T
-    D2 = np.maximum(D2, 0.0)
-
-    return np.sqrt(D2)
+    return cdist(X, Z, metric="euclidean")
 
 
 def exponential_kernel(X, Z, ell):
@@ -48,7 +56,10 @@ def exponential_kernel(X, Z, ell):
     if ell <= 0:
         raise ValueError("ell must be positive.")
 
-    return np.exp(-pairwise_distances(X, Z) / ell)
+    kernel = pairwise_distances(X, Z)
+    kernel *= -1.0 / ell
+    np.exp(kernel, out=kernel)
+    return kernel
 
 
 # ---------------------------------------------------------------------
@@ -76,6 +87,23 @@ class WorldData:
     noise: np.ndarray
 
 
+def _cholesky_posterior_projection(X_train, y_train, X_eval, ell, r, jitter):
+    """Return the posterior mean and W = L^(-1) K(X_train, X_eval)."""
+    # Column-major storage lets LAPACK factor and solve in place.
+    K_train = exponential_kernel(X_train, X_train, ell).T
+    K_train.flat[::len(X_train) + 1] += r**2 + jitter
+    factor, _ = cho_factor(K_train, lower=True, overwrite_a=True, check_finite=False)
+    whitened_y = solve_triangular(factor, y_train, lower=True, check_finite=False)
+    W = solve_triangular(
+        factor,
+        exponential_kernel(X_eval, X_train, ell).T,
+        lower=True,
+        overwrite_b=True,
+        check_finite=False,
+    )
+    return W.T @ whitened_y, W
+
+
 def gp_posterior_mean_and_var_diag(
     X_train,
     y_train,
@@ -84,39 +112,15 @@ def gp_posterior_mean_and_var_diag(
     r,
     jitter=1e-8,
 ):
-    """
-    Compute posterior mean mu_D and base posterior variance diagonal k_D(x,x).
-
-    Convention:
-
-        K_r = K(X,X) + r^2 I
-        mu_D(x) = k_X(x)^T K_r^{-1} y
-        k_D(x,x) = k(x,x) - k_X(x)^T K_r^{-1} k_X(x)
-
-    The full posterior is GP(mu_D, sigma^2 k_D), so sigma is applied later.
-    """
-    n = X_train.shape[0]
-
-    K_xx = exponential_kernel(X_train, X_train, ell)
-    K_r = K_xx + (r**2 + jitter) * np.eye(n)
-
+    """Compute the GP posterior mean and base covariance diagonal."""
     try:
-        c_factor = cho_factor(K_r, lower=True, check_finite=False)
+        mu, W = _cholesky_posterior_projection(X_train, y_train, X_eval, ell, r, jitter)
     except np.linalg.LinAlgError:
         return None, None
 
-    alpha = cho_solve(c_factor, y_train, check_finite=False)
-
-    K_eval_train = exponential_kernel(X_eval, X_train, ell)
-
-    mu = K_eval_train @ alpha
-    v = cho_solve(c_factor, K_eval_train.T, check_finite=False)
-
     # Exponential kernel has k(x,x)=1.
-    var_diag = 1.0 - np.sum(K_eval_train * v.T, axis=1)
-    var_diag = np.maximum(var_diag, 1e-12)
-
-    return mu, var_diag
+    var_diag = 1.0 - np.einsum("ij,ij->j", W, W)
+    return mu, np.maximum(var_diag, 1e-12)
 
 
 def gp_posterior_mean_and_cov(
@@ -127,31 +131,70 @@ def gp_posterior_mean_and_cov(
     r,
     jitter=1e-8,
 ):
-    """
-    Compute posterior mean and full base posterior covariance on X_eval.
-
-    This is used only for finite-dimensional one-path diagnostic sampling, so
-    X_eval should be a relatively coarse grid.
-    """
-    n = X_train.shape[0]
-
-    K_xx = exponential_kernel(X_train, X_train, ell)
-    K_r = K_xx + (r**2 + jitter) * np.eye(n)
-
-    c_factor = cho_factor(K_r, lower=True, check_finite=False)
-    alpha = cho_solve(c_factor, y_train, check_finite=False)
-
-    K_eval_train = exponential_kernel(X_eval, X_train, ell)
-    K_eval_eval = exponential_kernel(X_eval, X_eval, ell)
-
-    mu = K_eval_train @ alpha
-    v = cho_solve(c_factor, K_eval_train.T, check_finite=False)
-    cov = K_eval_eval - K_eval_train @ v
-
+    """Return the mean and full base posterior covariance for path sampling."""
+    mu, W = _cholesky_posterior_projection(X_train, y_train, X_eval, ell, r, jitter)
+    cov = exponential_kernel(X_eval, X_eval, ell)
+    cov -= W.T @ W
     cov = 0.5 * (cov + cov.T)
-    cov[np.diag_indices_from(cov)] += jitter
-
+    cov.flat[::len(X_eval) + 1] += jitter
     return mu, cov
+
+
+@lru_cache(maxsize=1)
+def _require_mps():
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError("--device mps requires PyTorch.") from exc
+    mps = getattr(torch.backends, "mps", None)
+    if mps is None or not mps.is_available():
+        raise RuntimeError(
+            "--device mps requires an MPS-enabled PyTorch installation and a supported Mac."
+        )
+    return torch
+
+
+def _spectral_gp_posteriors(world, X_eval, ell, r_values, jitter, device):
+    """Share one kernel eigendecomposition and test projection across ridge values."""
+    eigenvalues, Q = eigh(
+        exponential_kernel(world.X_train, world.X_train, ell).T,
+        driver="evd",
+        overwrite_a=True,
+        check_finite=False,
+    )
+    shifted = eigenvalues[None, :] + np.square(r_values)[:, None] + jitter
+    if np.any(shifted <= 0):
+        raise np.linalg.LinAlgError("Nonpositive regularized kernel eigenvalue.")
+    weights = 1.0 / shifted
+    cross = exponential_kernel(world.X_train, X_eval, ell)
+
+    if device == "mps":
+        torch = _require_mps()
+        Q_t_mps = torch.from_numpy(np.ascontiguousarray(Q.T, dtype=np.float32)).to("mps")
+        cross_mps = torch.from_numpy(np.ascontiguousarray(cross, dtype=np.float32)).to("mps")
+        projected = (Q_t_mps @ cross_mps).cpu().numpy().astype(np.float64)
+    else:
+        projected = Q.T @ cross
+
+    means = (weights * (Q.T @ world.y_train)) @ projected
+    np.square(projected, out=projected)
+    variances = np.maximum(1.0 - weights @ projected, 1e-12)
+    return list(zip(means, variances))
+
+
+def _gp_posteriors_for_r_values(world, X_eval, ell, r_values, jitter, device):
+    # The eigendecomposition pays off when there are many large solves to share.
+    if len(r_values) >= 6 and len(X_eval) >= len(world.X_train):
+        try:
+            return _spectral_gp_posteriors(world, X_eval, ell, r_values, jitter, device)
+        except np.linalg.LinAlgError:
+            # Fall back to individual factorizations so valid ridge values are scored.
+            pass
+
+    return [
+        gp_posterior_mean_and_var_diag(world.X_train, world.y_train, X_eval, ell, r, jitter)
+        for r in r_values
+    ]
 
 
 def posterior_excursion_probability(mu, var_diag, sigma, threshold):
@@ -341,22 +384,59 @@ def sample_population_worlds(
 # ---------------------------------------------------------------------
 
 
+def exp_kernel_unit_square_kappa(ell):
+    """Return inf_{x,z in [0,1]^2} exp(-||x-z||/ell)."""
+    if ell <= 0.0:
+        raise ValueError("ell must be positive.")
+    return math.exp(-math.sqrt(2.0) / float(ell))
+
+
+@lru_cache(maxsize=None)
+def _generic_sensitivity_cached(n, ell, r, M_Y):
+    """Cache the minimum of the coupled, operator, and spectral Delta_n bounds."""
+    kappa = exp_kernel_unit_square_kappa(ell)
+    return float(
+        dp_utils.delta_n_generic(
+            n=int(n),
+            r=float(r),
+            kappa=kappa,
+            M_Y=float(M_Y),
+        )
+    )
+
+
 def dp_epsilon_for_params(n, ell, r, sigma, M_Y, L, delta, alpha_grid_size):
     """
-    Epsilon for one parameter triple using the alpha-optimized bound in
-    dp_utils.py for the 2D unit-square exponential kernel.
+    Return epsilon from the tightened generic-response accountant.
+
+    For k(x,z)=exp(-||x-z||/ell) on [0,1]^2, the global kernel lower
+    bound used by dp_utils.py is kappa=exp(-sqrt(2)/ell). The specialized
+    one-dimensional exponential-kernel refinement is not valid in 2D.
+
+    The Gaussian smoothing later applied to sampled paths is deterministic
+    post-processing, so this call uses eta=0 rather than treating that
+    smoothing bandwidth as additional GP noise.
     """
-    out = epsilon_for_delta_exp_kernel_unit_square(
-        n=n,
-        ell=ell,
-        r=r,
-        sigma=sigma,
-        M_Y=M_Y,
-        L=L,
-        delta=delta,
-        grid_size=alpha_grid_size,
+    kappa = exp_kernel_unit_square_kappa(ell)
+    sensitivity = _generic_sensitivity_cached(
+        int(n), float(ell), float(r), float(M_Y)
     )
-    return float(out["Epsilon"])
+    return float(
+        dp_utils.epsilon_for_delta(
+            n=int(n),
+            r=float(r),
+            kappa=kappa,
+            sigma=float(sigma),
+            M_Y=float(M_Y),
+            L=int(L),
+            delta=float(delta),
+            model=DP_MODEL,
+            eta=DP_ETA,
+            sensitivity_override=sensitivity,
+            grid_size=int(alpha_grid_size),
+            return_details=False,
+        )
+    )
 
 
 def make_candidate_grid(ell_grid, r_grid, sigma_grid):
@@ -370,9 +450,9 @@ def make_candidate_grid(ell_grid, r_grid, sigma_grid):
 
 def make_refined_candidates(
     top_results,
-    ell_bounds=(0.025, 1.0),
-    r_bounds=(0.25, 10.00),
-    sigma_bounds=(0.02, 1.20),
+    ell_bounds=(0.025, 0.5),
+    r_bounds=(4., 9.00),
+    sigma_bounds=(0.02, 0.4),
     factors=(0.75, 0.85, 0.925, 1.0, 1.075, 1.15, 1.25),
     decimals=8,
 ):
@@ -419,128 +499,100 @@ def evaluate_population_candidates(
     jitter=1e-8,
     verbose=True,
     label="grid",
+    device="cpu",
 ):
-    """
-    Evaluate candidate triples by mean BCE over sampled worlds. If epsilon0
-    is not None, candidates with epsilon > epsilon0 are skipped.
-    """
+    """Score feasible candidate triples by mean BCE over sampled worlds."""
     n_reps = len(worlds)
-
-    # Group sigmas by (ell, r) so the posterior mean/variance is computed once.
     grouped = {}
+    pair_order = {}
     for ell, r, sigma in candidates:
-        grouped.setdefault((float(ell), float(r)), []).append(float(sigma))
+        ell, r, sigma = float(ell), float(r), float(sigma)
+        grouped.setdefault(ell, {}).setdefault(r, []).append(sigma)
+        pair_order.setdefault((ell, r), len(pair_order))
 
-    best = None
+    def rank(result):
+        return result.mean_bce, pair_order[result.ell, result.r]
+
     all_results = []
+    n_lengths = len(grouped)
 
-    n_total = len(grouped)
-
-    for counter, ((ell, r), sigmas) in enumerate(grouped.items(), start=1):
-        sigmas = np.array(sorted(set(sigmas)), dtype=float)
-        n_sigma = len(sigmas)
-
-        epsilons = np.array([
-            dp_epsilon_for_params(
-                n=n_data,
-                ell=ell,
-                r=r,
-                sigma=sigma,
-                M_Y=M_Y,
-                L=L,
-                delta=delta,
-                alpha_grid_size=alpha_grid_size,
-            )
-            for sigma in sigmas
-        ])
-
-        feasible = np.ones(n_sigma, dtype=bool)
-        if epsilon0 is not None:
-            feasible = epsilons < epsilon0
-
-        if not np.any(feasible):
-            if verbose:
-                print(
-                    f"[{label} {counter:>3}/{n_total}] "
-                    f"ell={ell:.4g}, r={r:.4g}: no epsilon-feasible sigmas"
+    for counter, (ell, by_r) in enumerate(grouped.items(), start=1):
+        feasible_groups = {}
+        for r, sigma_candidates in by_r.items():
+            sigmas = np.array(sorted(set(sigma_candidates)), dtype=float)
+            epsilons = np.array([
+                dp_epsilon_for_params(
+                    n=n_data,
+                    ell=ell,
+                    r=r,
+                    sigma=sigma,
+                    M_Y=M_Y,
+                    L=L,
+                    delta=delta,
+                    alpha_grid_size=alpha_grid_size,
                 )
-            continue
-
-        bce_by_sigma_rep = np.full((n_sigma, n_reps), np.nan)
-
-        for j, world in enumerate(worlds):
-            mu, var_diag = gp_posterior_mean_and_var_diag(
-                X_train=world.X_train,
-                y_train=world.y_train,
-                X_eval=X_eval,
-                ell=ell,
-                r=r,
-                jitter=jitter,
-            )
-
-            if mu is None:
-                continue
-
-            denom = sigmas[:, None] * np.sqrt(var_diag)[None, :]
-            z = (mu[None, :] - threshold) / denom
-            p = ndtr(z)
-
-            bce_by_sigma_rep[:, j] = binary_cross_entropy(
-                p,
-                s_true_all[j],
-            )
-
-        for a, sigma in enumerate(sigmas):
-            if not feasible[a]:
-                continue
-
-            bces = bce_by_sigma_rep[a]
-            bces = bces[np.isfinite(bces)]
-
-            if len(bces) == 0:
-                continue
-
-            mean_bce = float(np.mean(bces))
-            std_bce = float(np.std(bces, ddof=1)) if len(bces) > 1 else 0.0
-            se_bce = float(std_bce / np.sqrt(len(bces)))
-
-            result = GPGridSearchResult(
-                ell=float(ell),
-                r=float(r),
-                sigma=float(sigma),
-                mean_bce=mean_bce,
-                std_bce=std_bce,
-                se_bce=se_bce,
-                epsilon=float(epsilons[a]),
-            )
-
-            all_results.append(result)
-
-            if best is None or result.mean_bce < best.mean_bce:
-                best = result
+                for sigma in sigmas
+            ])
+            if epsilon0 is not None:
+                feasible = epsilons < epsilon0
+                sigmas, epsilons = sigmas[feasible], epsilons[feasible]
+            if sigmas.size:
+                bces = np.full((sigmas.size, n_reps), np.nan)
+                feasible_groups[r] = sigmas, epsilons, bces
 
         if verbose:
-            if best is None:
-                best_msg = "no feasible candidate yet"
-            else:
-                best_msg = (
-                    f"best=(ell={best.ell:.4g}, r={best.r:.4g}, "
-                    f"sigma={best.sigma:.4g}, eps={best.epsilon:.4g}), "
-                    f"mean BCE={best.mean_bce:.6f}"
-                )
             print(
-                f"[{label} {counter:>3}/{n_total}] "
-                f"ell={ell:.4g}, r={r:.4g}, {best_msg}"
+                f"[{label} {counter:>3}/{n_lengths}] ell={ell:.4g}: "
+                f"{len(feasible_groups)} feasible r values",
+                flush=True,
+            )
+        if not feasible_groups:
+            continue
+
+        r_values = tuple(feasible_groups)
+        for j, world in enumerate(worlds):
+            posteriors = _gp_posteriors_for_r_values(world, X_eval, ell, r_values, jitter, device)
+            for (mu, var_diag), (sigmas, _, bces) in zip(posteriors, feasible_groups.values()):
+                if mu is None:
+                    continue
+                denom = sigmas[:, None] * np.sqrt(var_diag)[None, :]
+                p = ndtr((mu[None, :] - threshold) / denom)
+                bces[:, j] = binary_cross_entropy(p, s_true_all[j])
+
+        for r, (sigmas, epsilons, bce_by_sigma) in feasible_groups.items():
+            for sigma, epsilon, bces in zip(sigmas, epsilons, bce_by_sigma):
+                bces = bces[np.isfinite(bces)]
+                if not len(bces):
+                    continue
+
+                std_bce = float(np.std(bces, ddof=1)) if len(bces) > 1 else 0.0
+                all_results.append(GPGridSearchResult(
+                    ell=ell,
+                    r=r,
+                    sigma=float(sigma),
+                    mean_bce=float(np.mean(bces)),
+                    std_bce=std_bce,
+                    se_bce=float(std_bce / np.sqrt(len(bces))),
+                    epsilon=float(epsilon),
+                ))
+
+        if verbose and all_results:
+            best = min(all_results, key=rank)
+            print(
+                f"  best=(ell={best.ell:.4g}, r={best.r:.4g}, "
+                f"sigma={best.sigma:.4g}, eps={best.epsilon:.4g}), "
+                f"mean BCE={best.mean_bce:.6f}",
+                flush=True,
             )
 
-    if best is None:
+    if not all_results:
         raise RuntimeError(
             "No valid parameter setting found. For private search, try "
             "increasing epsilon0, increasing sigma/r grid, or changing M_Y."
         )
 
-    all_results = sorted(all_results, key=lambda z: z.mean_bce)
-    return best, all_results
+    all_results.sort(key=rank)
+    return all_results[0], all_results
 
 
 def run_population_gridsearch(
@@ -557,6 +609,7 @@ def run_population_gridsearch(
     delta,
     alpha_grid_size=81,
     verbose=True,
+    device="cpu",
 ):
     """
     Unconstrained population-BCE grid search over a rectangular grid.
@@ -576,6 +629,7 @@ def run_population_gridsearch(
         alpha_grid_size=alpha_grid_size,
         verbose=verbose,
         label="public",
+        device=device,
     )
 
 
@@ -591,6 +645,7 @@ def run_private_coarse_to_refined_gridsearch(
     epsilon0,
     alpha_grid_size=81,
     verbose=True,
+    device="cpu",
 ):
     """
     Private grid search:
@@ -600,15 +655,15 @@ def run_private_coarse_to_refined_gridsearch(
     3. one multiplicative local refinement round around those top candidates.
     """
     coarse_ell_grid = np.array([
-        0.05, 0.10, 0.14, 0.18, 0.24, 0.35, 0.45
+        0.05, 0.10, 0.14, 0.18, 0.24
     ])
 
     coarse_r_grid = np.array([
-        2.50, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5, 8.0
+        4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.25, 7.5, 7.75, 8.0
     ])
 
     coarse_sigma_grid = np.array([
-        0.01, 0.05, 0.08, 0.12, 0.18, 0.27, 0.40
+        0.01, 0.05, 0.08, 0.12, 0.18, 0.27
     ])
 
     coarse_candidates = make_candidate_grid(
@@ -632,6 +687,7 @@ def run_private_coarse_to_refined_gridsearch(
         alpha_grid_size=alpha_grid_size,
         verbose=verbose,
         label="private coarse",
+        device=device,
     )
 
     top3 = coarse_results[:3]
@@ -652,6 +708,7 @@ def run_private_coarse_to_refined_gridsearch(
         alpha_grid_size=alpha_grid_size,
         verbose=verbose,
         label="private refined",
+        device=device,
     )
 
     return {
@@ -1326,6 +1383,14 @@ def save_results_json(
 ):
     payload = {
         "args": vars(args),
+        "privacy_accountant": {
+            "version": dp_utils.ACCOUNTANT_VERSION,
+            "model": DP_MODEL,
+            "eta": DP_ETA,
+            "kappa_formula": DP_KAPPA_FORMULA,
+            "sensitivity_bound": "min(coupled, operator, spectral)",
+            "conversion": "improved RDP-to-DP",
+        },
         "public": {
             "best_hyperparameters": result_to_jsonable(public_best),
             "population_threshold": summary_to_jsonable(public_C_summary),
@@ -1356,6 +1421,16 @@ def main():
     parser.add_argument("--latent-seed", type=int, default=0)
     parser.add_argument("--data-seed", type=int, default=1)
     parser.add_argument("--path-seed", type=int, default=123)
+
+    parser.add_argument(
+        "--device",
+        choices=("cpu", "mps"),
+        default="cpu",
+        help=(
+            "Use Mac MPS via PyTorch for the shared grid-search matrix product "
+            "in float32. Factorizations and posterior path sampling use the CPU."
+        ),
+    )
 
     parser.add_argument("--grid-size", type=int, default=80)
     parser.add_argument("--reference-grid-size", type=int, default=180)
@@ -1406,11 +1481,27 @@ def main():
     parser.add_argument("--sigmoid-gamma", type=float, default=5.0)
     parser.add_argument("--sigmoid-center-quantile", type=float, default=0.65)
 
-    parser.add_argument("--epsilon0", type=float, default=10.0)
+    parser.add_argument("--epsilon0", type=float, default=9.0)
     parser.add_argument("--delta", type=float, default=None)
-    parser.add_argument("--M-Y", type=float, default=1.0)
+    parser.add_argument(
+        "--M-Y",
+        type=float,
+        default=1.0,
+        help=(
+            "Public response bound used by the generic DP accountant. "
+            "This experiment requires M_Y >= 1 because |y_i| <= 1."
+        ),
+    )
     parser.add_argument("--L", type=int, default=1)
-    parser.add_argument("--alpha-grid-size", type=int, default=81)
+    parser.add_argument(
+        "--alpha-grid-size",
+        type=int,
+        default=81,
+        help=(
+            "Optimization-grid size passed to the tightened accountant "
+            "(kept under its old command-line name for compatibility)."
+        ),
+    )
 
     parser.add_argument(
         "--plot-rep",
@@ -1433,6 +1524,12 @@ def main():
     parser.add_argument("--skip-public", action="store_true")
 
     args = parser.parse_args()
+
+    if args.device == "mps":
+        try:
+            _require_mps()
+        except RuntimeError as exc:
+            parser.error(str(exc))
 
     if args.n_reps <= 0:
         raise ValueError("--n-reps must be positive.")
@@ -1472,10 +1569,16 @@ def main():
         raise ValueError("--path-grid-size must be at least 2.")
     if args.epsilon0 <= 0:
         raise ValueError("--epsilon0 must be positive.")
-    if args.M_Y < 0:
-        raise ValueError("--M-Y must be nonnegative.")
+    response_envelope = (1.0 - args.M_xi) + args.M_xi
+    if not math.isfinite(args.M_Y) or args.M_Y + 1e-12 < response_envelope:
+        raise ValueError(
+            f"--M-Y must be at least {response_envelope:g} for this response "
+            "model; a smaller value would invalidate the DP guarantee."
+        )
     if args.L <= 0:
         raise ValueError("--L must be positive.")
+    if args.alpha_grid_size < 12:
+        raise ValueError("--alpha-grid-size must be at least 12.")
 
     delta = args.delta if args.delta is not None else args.n_data ** (-1.1)
     if not (0.0 < delta < 1.0):
@@ -1505,6 +1608,15 @@ def main():
         sigmoid_gamma=args.sigmoid_gamma,
         sigmoid_center_quantile=args.sigmoid_center_quantile,
     )
+
+    max_abs_response = max(
+        float(np.max(np.abs(world.y_train))) for world in worlds
+    )
+    if max_abs_response > args.M_Y + 1e-10:
+        raise RuntimeError(
+            "Generated responses exceeded the declared --M-Y bound: "
+            f"max |y|={max_abs_response:.12g}, M_Y={args.M_Y:.12g}."
+        )
 
     # ------------------------------------------------------------
     # 2. Evaluation grid and true excursion sets.
@@ -1536,6 +1648,7 @@ def main():
     print(f"  n_reps = {args.n_reps}")
     print(f"  n_data = {args.n_data}")
     print(f"  M_xi = {args.M_xi}")
+    print(f"  grid-search device = {args.device}")
     print(f"  original [0,1] threshold q = {args.threshold_fraction:.6f}")
     print(f"  signed latent threshold 2q-1 = {latent_threshold:.6f}")
     print(f"  signal threshold t = {threshold:.6f}")
@@ -1553,9 +1666,14 @@ def main():
         print(f"  sigmoid_center_quantile = {args.sigmoid_center_quantile}")
     print()
     print("DP setup:")
+    print(f"  accountant = {dp_utils.ACCOUNTANT_VERSION}")
+    print(f"  model = {DP_MODEL}")
+    print(f"  kappa(ell) = {DP_KAPPA_FORMULA}")
+    print(f"  eta = {DP_ETA:g} (path smoothing is post-processing)")
     print(f"  epsilon0 = {args.epsilon0}")
     print(f"  delta = {delta:.6g}")
     print(f"  M_Y = {args.M_Y}")
+    print(f"  max observed |y| = {max_abs_response:.6g}")
     print(f"  L = {args.L}")
     print()
 
@@ -1570,15 +1688,15 @@ def main():
     p_public_all = None
 
     public_ell_grid = np.array([
-        0.10, 0.14, 0.18, 0.24, 0.35, 0.45, 0.5
+         0.24, 0.35, 0.45, 0.5, 0.75
     ])
 
     public_r_grid = np.array([
-       0.27, 0.40, 0.60, 0.90, 1.30, 1.50, 1.70, 2.0, 2.5
+       0.60, 0.90, 1.30, 1.50, 1.70, 2.0, 2.5
     ])
 
     public_sigma_grid = np.array([
-        0.05, 0.08, 0.12, 0.18, 0.27, 0.40, 0.60
+        0.05, 0.08, 0.12, 0.18, 0.27, 0.40
     ])
 
     if not args.skip_public:
@@ -1597,6 +1715,7 @@ def main():
             delta=delta,
             alpha_grid_size=args.alpha_grid_size,
             verbose=not args.no_verbose,
+            device=args.device,
         )
 
         print()
@@ -1652,6 +1771,7 @@ def main():
         epsilon0=args.epsilon0,
         alpha_grid_size=args.alpha_grid_size,
         verbose=not args.no_verbose,
+        device=args.device,
     )
 
     private_best = private_search["refined_best"]
@@ -1749,6 +1869,10 @@ def main():
         "delta": delta,
         "M_Y": args.M_Y,
         "L": args.L,
+        "dp_accountant_version": dp_utils.ACCOUNTANT_VERSION,
+        "dp_model": DP_MODEL,
+        "dp_eta": DP_ETA,
+        "dp_kappa_formula": DP_KAPPA_FORMULA,
         "coarse_best": result_to_jsonable(private_search["coarse_best"]),
         "refined_best": result_to_jsonable(private_search["refined_best"]),
         "top3_coarse": [asdict(r) for r in private_search["top3_coarse"]],

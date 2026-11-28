@@ -106,7 +106,7 @@ chmod +x download_price_paid_and_postcodes.sh
 ```
 To fit the GP hyperparameters run:
 ```
-python fit_hexbin_gp_excursion_london_private.py \
+python fit_transactions_gp_excursion_london_private.py \
   --ppd pp-2017.csv \
   --postcode-lookup NSPL.csv \
   --threshold 13.0 \

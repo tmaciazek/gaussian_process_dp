@@ -12,6 +12,13 @@ and to reproduce the plots from Appendix B.5 showing how many sample paths can b
 python plot_lmax_contours.py --epsilon-budget 10.0
 ```
 
+## RDP and DP tightness checks
+
+To recreate the checks, run:
+```
+python replot_gp_rdp_tightness.py --dimension <dim>
+```
+
 ## LiRA Membership Inference Attack
 
 Example: to recreate the LiRA attack results for $r=0.1$, $\sigma=0.5$ and $L=3$ posterior draws run the following command:
@@ -59,12 +66,6 @@ python plot_lira_shadow_histograms.py \
   --out-dir mia_histograms \
   --basename lira_histograms \
   --formats pdf,png
-```
-## RDP and DP tightness checks
-
-To recreate the checks, run:
-```
-python replot_gp_rdp_tightness.py --dimension <dim>
 ```
 
 ## 1D Excursion Set Experiments

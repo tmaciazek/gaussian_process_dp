@@ -60,6 +60,12 @@ python plot_lira_shadow_histograms.py \
   --basename lira_histograms \
   --formats pdf,png
 ```
+## RDP and DP tightness checks
+
+To recreate the checks, run:
+```
+python replot_gp_rdp_tightness.py --dimension <dim>
+```
 
 ## 1D Excursion Set Experiments
 To recreate the 1D excurion set results for $M_\xi=0.5$ just set `--m-eps 0.5` below. 
@@ -105,7 +111,7 @@ python fit_hexbin_gp_excursion_london_private.py \
   --threshold 13.0 \
   --gridsize 100 \
   --mincnt 1 \
-  --epsilon0 10 \
+  --epsilon0 9 \
   --M-Y 1.0 \
   --L 1 \
   --out-figure london_hexbin_gp_public_excursion.png \
@@ -125,4 +131,17 @@ python fit_hexbin_gp_excursion_london_private_json.py \
   --n-sample-paths 3 \
   --path-grid-size 60 \
   --path-seed 0
+```
+To reproduce the public-grid baseline, run
+```
+plot_london_dp_transaction_sums.py \
+  --transactions london_transactions_gp_transactions_from_json.csv \
+  --public-summary london_transactions_gp_summary.json \
+  --epsilon 9 \
+  --grid-size 132 \
+  --smooth-sigma 1 \
+  --out-figure london_dp_transaction_sums.pdf \
+  --out-csv london_dp_transaction_sums.csv \
+  --out-summary london_dp_transaction_sums_summary.json \
+  --no-show
 ```

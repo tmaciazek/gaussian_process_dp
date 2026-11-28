@@ -131,7 +131,7 @@ python fit_transactions_gp_excursion_london_private_json.py \
   --response-scale 1.0 \
   --gridsize 100 \
   --mincnt 1 \
-  --n-sample-paths 3 \
+  --n-sample-paths 2 \
   --path-grid-size 60 \
   --path-seed 0
 ```

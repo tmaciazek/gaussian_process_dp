@@ -19,55 +19,6 @@ To recreate the checks, run:
 python replot_gp_rdp_tightness.py --dimension <dim>
 ```
 
-## LiRA Membership Inference Attack
-
-Example: to recreate the LiRA attack results for $r=0.1$, $\sigma=0.5$ and $L=3$ posterior draws run the following command:
-```
-python lira_fhat_vhat_latent_gmm_exp1d.py \
-  --n 10 \
-  --ell 1 \
-  --r 0.1 \
-  --sigma 0.5 \
-  --n-posterior-draws 3 \
-  --n-shadow 10000 \
-  --n-eval 10000 \
-  --seed 0 \
-  --save-dir lira_exp1D_results
-```
-To reproduce Figures 2 and 3 from the paper run the full workflow generating data and plots as follows:
-```
-chmod +x mia_submit.sh
-
-./mia_submit.sh single
-python lira_plots_updated.py --mode single
-
-./mia_submit.sh composition
-python lira_plots_updated.py --mode composition
-```
-
-To reproduce the histograms from Figure 7 run
-```
-python plot_lira_shadow_histograms.py \
-  --lira-script lira_fhat_vhat_latent_gmm_exp1d.py \
-  --pairs "0.1,0.5;0.1,100;2,0.5" \
-  --n 10 \
-  --x0 0.5 \
-  --ell 1 \
-  --m-eps 0 \
-  --L 3 \
-  --n-shadow 10000 \
-  --seed 0 \
-  --dp-n 10 \
-  --dp-delta 0.001 \
-  --dp-grid-size 31 \
-  --bins 55 \
-  --n-cols 3 \
-  --no-share-x \
-  --out-dir mia_histograms \
-  --basename lira_histograms \
-  --formats pdf,png
-```
-
 ## 1D Excursion Set Experiments
 To recreate the 1D excurion set results for $M_\xi=0.5$ just set `--m-eps 0.5` below. 
 ```
@@ -147,4 +98,53 @@ plot_london_dp_transaction_sums.py \
   --out-csv london_dp_transaction_sums.csv \
   --out-summary london_dp_transaction_sums_summary.json \
   --no-show
+```
+
+## LiRA Membership Inference Attack
+
+Example: to recreate the LiRA attack results for $r=0.1$, $\sigma=0.5$ and $L=3$ posterior draws run the following command:
+```
+python lira_fhat_vhat_latent_gmm_exp1d.py \
+  --n 10 \
+  --ell 1 \
+  --r 0.1 \
+  --sigma 0.5 \
+  --n-posterior-draws 3 \
+  --n-shadow 10000 \
+  --n-eval 10000 \
+  --seed 0 \
+  --save-dir lira_exp1D_results
+```
+To reproduce figures from the paper run the full workflow generating data and plots as follows:
+```
+chmod +x mia_submit.sh
+
+./mia_submit.sh single
+python lira_plots_updated.py --mode single
+
+./mia_submit.sh composition
+python lira_plots_updated.py --mode composition
+```
+
+To reproduce the LiRA histograms run
+```
+python plot_lira_shadow_histograms.py \
+  --lira-script lira_fhat_vhat_latent_gmm_exp1d.py \
+  --pairs "0.1,0.5;0.1,100;2,0.5" \
+  --n 10 \
+  --x0 0.5 \
+  --ell 1 \
+  --m-eps 0 \
+  --L 3 \
+  --n-shadow 10000 \
+  --seed 0 \
+  --dp-n 10 \
+  --dp-delta 0.001 \
+  --dp-grid-size 31 \
+  --bins 55 \
+  --n-cols 3 \
+  --no-share-x \
+  --out-dir mia_histograms \
+  --basename lira_histograms \
+  --formats pdf,png
 ```

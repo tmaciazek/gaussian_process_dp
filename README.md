@@ -78,13 +78,15 @@ Then, apply those hyperparameters to find the excursion set for 2018 data as fol
 python fit_transactions_gp_excursion_london_private_json.py \
   --ppd pp-2018.csv \
   --postcode-lookup NSPL.csv \
-  --threshold 13.0 \
-  --response-scale 1.0 \
-  --gridsize 100 \
-  --mincnt 1 \
+  --hyperparams-json london_gp_summary.json \
   --n-sample-paths 2 \
-  --path-grid-size 60 \
-  --path-seed 0
+  --path-grid-size 100 \
+  --path-seed 0 \
+  --chunk-size 256 \
+  --kernel-block-size 256 \
+  --gp-backend mps \
+  --no-show \
+  --out-figure london_transactions_gp_minimal_from_json.pdf
 ```
 To reproduce the DP-SVGP baselines, run
 ```

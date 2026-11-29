@@ -38,8 +38,8 @@ probability grid before extracting its C-contour, exporting it and scoring its
 IoU. The default is 0 (disabled); the bandwidth is in --pred-grid-size grid cells.
 Private-path smoothing remains controlled separately by --smooth-path-sigma.
 British National Grid figures show eastings 510000--550000 and northings
-165000--192500. All IoUs use only original transactions inside that rectangle,
-including both positive and negative labels. All transactions still train the GP.
+165000--192500. IoU counts one marker per original coordinate and label inside
+that rectangle. Locations with both labels contribute one marker of each class.
 Original-data figures, transaction CSVs and utility statistics are non-private
 research diagnostics. The accountant's n is the number of transaction records.
 
@@ -386,7 +386,7 @@ def add_gp_computation_arguments(parser: argparse.ArgumentParser) -> None:
         help="Columns per training-kernel construction block; controls temporary memory, not training size.",
     )
     parser.add_argument(
-        "--gp-compress-duplicates", action="store_true",
+        "--gp-compress-duplicates", action="store_true", default=True,
         help=("Opt-in exact algebraic reduction of identical coordinates: use their mean and noise "
               "variance (r^2+jitter)/multiplicity. Same posterior; all transactions still count for DP and IoU."),
     )
@@ -712,14 +712,27 @@ def evaluate_grid_excursion_iou(
     *,
     cutoff: float = 0.0,
     inclusive: bool = False,
+    original_locations: Optional[np.ndarray] = None,
 ) -> dict:
-    """Score supplied transaction locations, interpolating before thresholding."""
+    """Score one marker per original coordinate and label.
+
+    Use original locations to identify overlaps and model locations to interpolate
+    predictions. If original locations are omitted, use the supplied coordinates
+    for both.
+    """
     centres = np.asarray(X_locations, dtype=float)
     truth = np.asarray(original_labels, dtype=bool)
     if centres.ndim != 2 or centres.shape[1] != 2:
-        raise ValueError("Expected two coordinates per original transaction location")
+        raise ValueError("Expected two model coordinates per transaction")
     if truth.shape != (len(centres),) or len(truth) == 0:
         raise ValueError("Expected one original excursion label per transaction")
+    marker_locations = centres if original_locations is None else np.asarray(original_locations, dtype=float)
+    if marker_locations.shape != centres.shape:
+        raise ValueError("Expected one original coordinate pair per scored transaction")
+    marker_keys = np.column_stack((marker_locations, truth))
+    _, marker_indices = np.unique(marker_keys, axis=0, return_index=True)
+    marker_truth = truth[marker_indices]
+
     ny, nx = grid_shape
     if ny < 2 or nx < 2 or np.shape(X_grid) != (ny * nx, 2):
         raise ValueError("IoU needs a regular grid with at least two points on each axis")
@@ -738,21 +751,24 @@ def evaluate_grid_excursion_iou(
     interpolator = RegularGridInterpolator(
         (grid_y, grid_x), fields, method="linear", bounds_error=True,
     )
-    values_at_locations = interpolator(centres[:, [1, 0]])
+    marker_centres = centres[marker_indices]
+    values_at_locations = interpolator(marker_centres[:, [1, 0]])
     predicted = values_at_locations >= cutoff if inclusive else values_at_locations > cutoff
-    tp = np.count_nonzero(predicted & truth[:, None], axis=0)
-    fp = np.count_nonzero(predicted & ~truth[:, None], axis=0)
-    fn = np.count_nonzero(~predicted & truth[:, None], axis=0)
+    tp = np.count_nonzero(predicted & marker_truth[:, None], axis=0)
+    fp = np.count_nonzero(predicted & ~marker_truth[:, None], axis=0)
+    fn = np.count_nonzero(~predicted & marker_truth[:, None], axis=0)
     union = tp + fp + fn
     ious = np.divide(tp, union, out=np.ones(fields.shape[2], dtype=float), where=union > 0)
     return {
         "diagnostic_only_not_dp": True,
-        "evaluation_unit": "individual_transactions_at_public_bound_model_locations",
+        "evaluation_unit": "distinct_location_and_label",
         "reference": "original_transaction_log_price > threshold",
         "score_interpolation": "bilinear_values_before_thresholding",
         "support_mask_interpolated": False,
         "n_transactions": int(len(truth)),
         "n_positive_reference": int(np.count_nonzero(truth)),
+        "n_markers": int(len(marker_truth)),
+        "n_positive_markers": int(np.count_nonzero(marker_truth)),
         "cutoff": float(cutoff),
         "threshold_inclusive": bool(inclusive),
         "iou_per_field": ious.tolist(),
@@ -777,6 +793,7 @@ def evaluate_private_sample_path_iou(
     grid_shape: Tuple[int, int],
     smooth_sigma: float,
     X_locations: Optional[np.ndarray] = None,
+    original_locations: Optional[np.ndarray] = None,
 ) -> dict:
     """Score plot-grid-smoothed paths at original transaction locations.
 
@@ -786,9 +803,8 @@ def evaluate_private_sample_path_iou(
     (after public-bound coordinate clipping), before thresholding. These may be
     a regional subset; original_labels must match that subset. If X_locations
     is omitted, score all X_train locations. Training always uses all X_train.
-    Repeated coordinates remain separate scored records. No path voting or
-    averaging is performed. Scoring is before the display-only public support
-    mask; it measures the posterior field at the selected records, not polygon area.
+    Score each path separately, using one marker per original coordinate and label.
+    Scoring uses the posterior field before the display-only public support mask.
     These IoUs use private ground truth and are non-private diagnostics.
     """
     if n_paths < 1:
@@ -804,12 +820,13 @@ def evaluate_private_sample_path_iou(
     scores = evaluate_grid_excursion_iou(
         X_grid, grid_shape, paths,
         X_train if X_locations is None else X_locations, original_labels,
+        original_locations=original_locations,
     )
     ious = np.asarray(scores["iou_per_field"], dtype=float)
     sd_ddof = 1 if n_paths > 1 else 0
     return {
         "diagnostic_only_not_dp": True,
-        "evaluation_unit": "individual_transactions_at_public_bound_model_locations",
+        "evaluation_unit": scores["evaluation_unit"],
         "reference": "original_transaction_log_price > threshold",
         "posterior_sample_threshold": 0.0,
         "plot_smoothing_applied": bool(smooth_sigma > 0),
@@ -819,6 +836,8 @@ def evaluate_private_sample_path_iou(
         "support_mask_interpolated": False,
         "n_transactions": scores["n_transactions"],
         "n_positive_reference": scores["n_positive_reference"],
+        "n_markers": scores["n_markers"],
+        "n_positive_markers": scores["n_positive_markers"],
         "n_paths": int(n_paths),
         "seed": int(seed),
         "iou_mean": float(np.mean(ious)),
@@ -1791,13 +1810,13 @@ def main() -> None:
     parser.add_argument("--threshold", type=float, default=None, help="Override log-price threshold stored in the JSON.")
     parser.add_argument("--background", choices=["dots", "heatmap"], default="dots",
                         help="Display original transactions as grey above-threshold dots and blue below-threshold downward triangles (default), or the median-price heatmap.")
-    parser.add_argument("--dot-size", type=float, default=4.0,
+    parser.add_argument("--dot-size", type=float, default=15,
                         help="Marker size in points squared; also applies to blue triangles unless --blue-triangle-size is given; display only.")
-    parser.add_argument("--dot-alpha", type=float, default=0.40,
+    parser.add_argument("--dot-alpha", type=float, default=0.2,
                         help="Dot opacity between 0 and 1; also applies to blue triangles unless --blue-dot-alpha is given; display only.")
-    parser.add_argument("--blue-dot-alpha", type=float, default=None,
+    parser.add_argument("--blue-dot-alpha", type=float, default=0.15,
                         help="Separate blue-triangle opacity between 0 and 1; default: use --dot-alpha; display only.")
-    parser.add_argument("--blue-triangle-size", type=float, default=None,
+    parser.add_argument("--blue-triangle-size", type=float, default=5,
                         help="Filled blue-triangle size in points squared; default: use --dot-size; display only.")
     parser.add_argument("--heatmap-grid-size", "--gridsize", dest="gridsize", type=int, default=None, help="Display-only resolution used with --background heatmap.")
     parser.add_argument("--heatmap-min-count", "--mincnt", dest="mincnt", type=int, default=None, help="Display-only minimum sales per pixel used with --background heatmap.")
@@ -1839,8 +1858,8 @@ def main() -> None:
     parser.add_argument(
         "--n-iou-paths", type=int, default=50,
         help=("Number of independent one-path posterior draws used to report mean IoU "
-              "and IoU SD after plot-grid smoothing at original transaction locations "
-              "inside the plot rectangle; 0 skips scoring. "
+              "and IoU SD after plot-grid smoothing. Score one marker per original coordinate "
+              "and label inside the plot rectangle. Set to 0 to skip scoring. "
               "Separate from the displayed paths and --L."),
     )
     parser.add_argument(
@@ -1850,7 +1869,7 @@ def main() -> None:
     parser.add_argument(
         "--smooth-nonprivate-sigma",
         type=float,
-        default=0.0,
+        default=0.5,
         help=(
             "Gaussian smoothing bandwidth, in prediction-grid cells (--pred-grid-size), "
             "applied to non-private excursion probabilities before the black C-contour, "
@@ -1860,7 +1879,7 @@ def main() -> None:
     parser.add_argument(
         "--smooth-path-sigma",
         type=float,
-        default=1.0,
+        default=1.9,
         help=(
             "Gaussian smoothing bandwidth, in path-grid cells, applied to posterior "
             "sample paths before plotting zero-contour boundaries and scoring IoU. Use 0 to disable."
@@ -1887,12 +1906,7 @@ def main() -> None:
     support_group.add_argument(
         "--mask-sparse-outer-region",
         action="store_true",
-        help=(
-            "Only in the corners (easting < 515000 AND northing < 170000) or "
-            "(easting < 515000 AND northing > 190000), or the strip easting > 545000, "
-            "require at least five distinct PUBLIC calibration locations within 500 metres. "
-            "The rest stays unmasked. BNG coordinates required; display/export only, IoU unchanged."
-        ),
+        default=True
     )
     support_group.add_argument(
         "--mask-outside-point-support", "--mask-outside-hex-support", dest="no_mask_outside_point_support",
@@ -2166,12 +2180,13 @@ def main() -> None:
     XX, YY, Xgrid_orig = make_prediction_grid(X_orig, args.pred_grid_size, args.pred_margin_frac, bounds=bounds)
     Xgrid, _ = normalise_xy(Xgrid_orig, bounds=bounds)
     plot_bounds = plot_region_bounds(coord_type, XX, YY)
-    # Select by ORIGINAL coordinates, before public-bound clipping. Keep both
-    # label classes and every repeated transaction inside the plot rectangle.
+    # Select by original coordinates. Use those coordinates to identify marker
+    # overlaps, since clipping can map distinct locations to the same model point.
     iou_in_plot = (
         (X_orig[:, 0] >= plot_bounds["xmin"]) & (X_orig[:, 0] <= plot_bounds["xmax"])
         & (X_orig[:, 1] >= plot_bounds["ymin"]) & (X_orig[:, 1] <= plot_bounds["ymax"])
     )
+    X_iou_orig = X_orig[iou_in_plot]
     X_iou, labels_iou = X[iou_in_plot], labels[iou_in_plot]
     iou_region = {
         "bounds": plot_bounds,
@@ -2182,11 +2197,6 @@ def main() -> None:
         "n_transactions_excluded": int(np.count_nonzero(~iou_in_plot)),
     }
     if args.n_iou_paths > 0:
-        print(
-            f"IoU restricted to plot rectangle: x=[{plot_bounds['xmin']:g}, {plot_bounds['xmax']:g}], "
-            f"y=[{plot_bounds['ymin']:g}, {plot_bounds['ymax']:g}]; "
-            f"{len(X_iou):,} of {len(X):,} original transactions."
-        )
         if len(X_iou) == 0:
             print("No transactions inside the plot rectangle; IoU is undefined and will be skipped.")
 
@@ -2232,12 +2242,6 @@ def main() -> None:
         if args.mask_sparse_outer_region:
             support_radius = OUTER_PUBLIC_SUPPORT_RULE["radius_metres"]
             support_mask = mask_grid_to_public_outer_support(Xgrid_orig, public_support_coordinates)
-            print(
-                "Outer-region public density mask: require at least five distinct public locations "
-                "within 500 m only where (easting < 515000 AND northing < 170000) OR "
-                "(easting < 515000 AND northing > 190000) OR easting > 545000; "
-                "all locations outside those regions are kept."
-            )
         else:
             support_radius = estimate_point_support_radius(
                 X_points_orig=public_support_coordinates,
@@ -2277,19 +2281,21 @@ def main() -> None:
     displayed_private_path_iou = None
     if args.n_iou_paths > 0 and len(X_iou) > 0:
         print(
-            f"Evaluating {args.n_iou_paths} private posterior sample paths at "
-            f"transaction model locations inside the plot (plot-grid smoothing sigma="
+            f"Evaluating {args.n_iou_paths} private posterior sample paths on "
+            f"distinct labelled markers inside the plot (plot-grid smoothing sigma="
             f"{args.smooth_path_sigma:g}, threshold zero)...",
             flush=True,
         )
         private_sample_path_iou = evaluate_private_sample_path_iou(
             X_train=X, y_train=y, original_labels=labels_iou, X_locations=X_iou,
+            original_locations=X_iou_orig,
             ell=private_hp["ell"], r=private_hp["r"], sigma=private_hp["sigma"],
             n_paths=args.n_iou_paths, seed=iou_seed,
             X_grid=Xpath, grid_shape=XX_path.shape, smooth_sigma=args.smooth_path_sigma,
         )
         private_sample_path_iou["evaluation_region"] = iou_region
-        print("Private one-path IoU vs original transaction labels INSIDE THE PLOT:")
+        print("Private one-path IoU on distinct labelled markers inside the plot:")
+        print(f"  Markers scored: {private_sample_path_iou['n_markers']:,}")
         print(f"  Mean IoU: {private_sample_path_iou['iou_mean']:.6f}")
         print(f"  IoU SD:   {private_sample_path_iou['iou_sd']:.6f}")
         print(f"  Number of paths: {args.n_iou_paths}")
@@ -2311,7 +2317,7 @@ def main() -> None:
         # display-support mask. Reuse existing predictions and displayed draws.
         non_private_boundary_iou = evaluate_grid_excursion_iou(
             Xgrid, XX.shape, P_public_unmasked, X_iou, labels_iou,
-            cutoff=C_public, inclusive=True,
+            cutoff=C_public, inclusive=True, original_locations=X_iou_orig,
         )
         non_private_boundary_iou["field"] = "non_private_probability_boundary_shown_in_black"
         non_private_boundary_iou["evaluation_region"] = iou_region
@@ -2321,7 +2327,7 @@ def main() -> None:
             "smoothing_target": "posterior_excursion_probability_grid_before_thresholding",
             "prediction_grid_shape": [int(XX.shape[0]), int(XX.shape[1])],
         })
-        print("IoU checks vs the SAME original transaction labels INSIDE THE PLOT:")
+        print("IoU checks on the same distinct labelled markers inside the plot:")
         print(
             "  Non-private black boundary IoU: "
             f"{non_private_boundary_iou['iou_per_field'][0]:.6f}"
@@ -2329,6 +2335,7 @@ def main() -> None:
         if args.n_sample_paths > 0:
             displayed_private_path_iou = evaluate_grid_excursion_iou(
                 Xpath, XX_path.shape, private_path_samples, X_iou, labels_iou,
+                original_locations=X_iou_orig,
             )
             displayed_private_path_iou.update({
                 "path_seed": int(args.path_seed),
@@ -2352,10 +2359,6 @@ def main() -> None:
                 support_radius=support_radius,
             )
         private_path_samples = apply_support_mask_3d(private_path_samples, path_support_mask)
-        print(
-            f"Masked posterior sample paths ({support_mask_mode}): "
-            f"kept {path_support_mask.mean():.3f} of path-grid points"
-        )
 
     contour_dfs = extract_contours(XX, YY, P_public, level=C_public)
     if contour_dfs:

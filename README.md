@@ -71,7 +71,7 @@ python fit_transactions_gp_excursion_london_private.py \
   --out-summary london_hexbin_gp_summary.json \
   --no-show
 ```
-Use --device gpu for faster calculation on GPU or --device mps for faster calculation on Macbook.
+Use --gp-backend cuda for faster calculation on GPU or --gp-backend mps for faster calculation on Macbook.
 
 Then, apply those hyperparameters to find the excursion set for 2018 data as follows:
 ```

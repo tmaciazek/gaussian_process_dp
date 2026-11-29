@@ -93,7 +93,7 @@ python run_honkela_melkas_exp1d.py --calibrate dp-svgp --m-xi 0.5 --n-inducing 1
 
 To reproduce the public-grid baseline, run
 ```
-plot_london_dp_transaction_sums.py \
+python plot_london_dp_transaction_sums.py \
   --transactions london_transactions_gp_transactions_from_json.csv \
   --public-summary london_transactions_gp_summary.json \
   --epsilon 9 \

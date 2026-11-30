@@ -66,8 +66,6 @@ python fit_transactions_gp_excursion_london_private.py \
   --epsilon0 9 \
   --M-Y 1.0 \
   --L 1 \
-  --out-figure london_gp_public_excursion.png \
-  --out-private-figure london_gp_private_excursion.png \
   --out-summary london_gp_summary.json \
   --no-show
 ```

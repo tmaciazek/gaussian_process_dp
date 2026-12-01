@@ -60,7 +60,7 @@ python fit_transactions_gp_excursion_london_private.py \
   --M-Y 1.0 \
   --L 1 \
   --out-summary london_gp_summary.json \
-  --no-show
+  --no-show --gp-backend mps
 ```
 Use --gp-backend cuda for faster calculation on GPU or --gp-backend mps for faster calculation on Apple Metal chip.
 

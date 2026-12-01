@@ -24,7 +24,6 @@ To recreate the 1D excursion set results at the desired NSR just change `--nsr` 
 ```
 python gridsearch_1Dexp_excursion_set_bce_L_release.py \
     --n-pairs 100 \
-    --n-target-grid 800 \
     --ell-true 1.0 \
     --n-posterior-draws 50 \
     --epsilon-threshold 9 \

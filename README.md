@@ -23,13 +23,13 @@ python replot_gp_rdp_tightness.py --dimension <dim>
 To recreate the 1D excursion set results at the desired NSR just change `--nsr` below. 
 ```
 python gridsearch_1Dexp_excursion_set_bce_L_release.py \
-    --n-train 400 \
     --n-pairs 100 \
     --n-target-grid 800 \
     --ell-true 1.0 \
     --n-posterior-draws 50 \
     --epsilon-threshold 9 \
     --epsilon-delta 0.001 \
+    --n-train 400 \
     --nsr 0.1
 ```
 

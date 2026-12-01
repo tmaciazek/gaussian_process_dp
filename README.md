@@ -22,7 +22,7 @@ python replot_gp_rdp_tightness.py --dimension <dim>
 ## 1D Excursion Set Experiments
 To recreate the 1D excursion set results at the desired NSR just change `--nsr` below. 
 ```
-python gridsearch_1Dexp_excursion_set_bce_L_release.py \
+python gridsearch_1Dexp_excursion_set_nll.py \
     --n-pairs 100 \
     --ell-true 1.0 \
     --n-posterior-draws 50 \

@@ -31,6 +31,10 @@ python gridsearch_1Dexp_excursion_set_nll.py \
     --n-train 400 \
     --nsr 0.1
 ```
+To reproduce the DP-SVGP baselines, run
+```
+python run_honkela_melkas_exp1d.py --calibrate dp-svgp --n-inducing 10 --n-train 400 --n-public 100 --out dp_tuned.json --nsr 0.5
+```
 
 ## 2D Excursion Set Experiments
 To recreate the 2D excurion set results at the desired NSR just change `--nsr` below.
@@ -78,10 +82,6 @@ python fit_transactions_gp_excursion_london_private_nll_json.py \
   --gp-backend mps \
   --no-show \
   --out-figure london_transactions_gp_minimal_from_json.pdf
-```
-To reproduce the DP-SVGP baselines, run
-```
-python run_honkela_melkas_exp1d.py --calibrate dp-svgp --m-xi 0.5 --n-inducing 10 --n-train 400 --n-public 100 --out dp_tuned.json
 ```
 
 To reproduce the public-grid baseline, run

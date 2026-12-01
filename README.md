@@ -50,7 +50,7 @@ chmod +x download_price_paid_and_postcodes.sh
 ```
 To fit the GP hyperparameters run:
 ```
-python fit_transactions_gp_excursion_london_private.py \
+python fit_transactions_gp_excursion_london_private_nll.py \
   --ppd pp-2017.csv \
   --postcode-lookup NSPL.csv \
   --threshold 13.0 \
@@ -66,7 +66,7 @@ Use --gp-backend cuda for faster calculation on GPU or --gp-backend mps for fast
 
 Then, apply those hyperparameters to find the excursion set for 2018 data as follows:
 ```
-python fit_transactions_gp_excursion_london_private_json.py \
+python fit_transactions_gp_excursion_london_private_nll_json.py \
   --ppd pp-2018.csv \
   --postcode-lookup NSPL.csv \
   --hyperparams-json london_gp_summary.json \

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Recalculate one M_xi column of the paper's 1D excursion-set table.
+"""Recalculate one amplitude-NSR column of the 1D excursion-set table.
 
-The coarse-to-refined search evaluates one global hyperparameter setting over
-independent (D,f_*) pairs. 
+The coarse-to-refined search uses one pool of independent (D, f_*) pairs.
+The default generator combines an exponential-kernel GP and independent
+Gaussian noise with unit total marginal variance before clipping. Training
+responses are clipped to [-1, 1]. Excursion labels come from the latent signal.
 
 The cutoff C for the unconstrained analytic probability map is selected on a
 separate validation sample. By default a one-path release is thresholded at
 c=t. Optionally, a path-value threshold c is selected on that separate
-validation sample. For each main pair, the private one-path utility is estimated
-from repeated independent draws from the posterior. 
-
-The script reports medians and interquartile ranges of the
-pair-level quantities.
+validation sample. After selection, the script draws a held-out pool of
+(D, f_*) pairs and reports medians and interquartile ranges on that pool.
+Private one-path utility is estimated using repeated posterior draws per pair.
 
 Privacy is calculated through the tightened 1D-exponential accountant in
 dp_utils.py
@@ -56,7 +56,8 @@ except Exception:  # pragma: no cover - fallback for minimal environments
         return vals.reshape(z.shape)
 
 
-_REQUIRED_DP_ACCOUNTANT_VERSION = "tight-rdp-2026-09"
+_REQUIRED_DP_ACCOUNTANT_VERSION = "tight-rdp-2026-11-spectral"
+_TRAIN_RESPONSE_BOUND = 1.0
 
 try:
     import dp_utils as _dp_utils
@@ -121,8 +122,16 @@ def effective_dimension_from_kernel(k_xx: np.ndarray, r: float) -> float:
 
 
 # ----------------------------
-# True fixed latent target f_*
+# Synthetic signal and observations
 # ----------------------------
+
+
+def generating_scales(nsr: float) -> tuple[float, float]:
+    """Return signal and noise standard deviations for unit total variance."""
+    if not np.isfinite(nsr) or nsr < 0.0:
+        raise ValueError("nsr must be finite and non-negative")
+    normalizer = float(np.hypot(1.0, nsr))
+    return 1.0 / normalizer, nsr / normalizer
 
 
 def sample_stationary_ou_values(
@@ -167,23 +176,30 @@ def sample_stationary_ou_values(
 def build_trials_from_clean_values(
     x_trains: list[np.ndarray],
     y_clean_trains: list[np.ndarray],
-    m_eps: float,
-    seed: int,
+    f_target: np.ndarray,
+    sigma_xi: float,
+    rng: np.random.Generator,
 ) -> list[dict]:
-    """Add uniform observation noise to precomputed latent training values."""
-    rng = np.random.default_rng(seed)
+    """Add independent Gaussian noise and clip the training observations."""
     trials: list[dict] = []
     for x_train, y_clean in zip(x_trains, y_clean_trains):
-        noise = rng.uniform(-m_eps, m_eps, size=len(x_train))
-        y_train = y_clean + noise
-        trials.append({"x_train": x_train, "y_train": y_train, "y_clean": y_clean, "noise": noise})
+        noise = rng.normal(0.0, sigma_xi, size=y_clean.shape)
+        y_train = np.clip(y_clean + noise, -_TRAIN_RESPONSE_BOUND, _TRAIN_RESPONSE_BOUND)
+        y_test = f_target + rng.normal(0.0, sigma_xi, size=f_target.shape)
+        trials.append({
+            "x_train": x_train,
+            "y_train": y_train,
+            "y_clean": y_clean,
+            "noise": noise,
+            "y_test": y_test,
+        })
     return trials
 
 
 def sample_fixed_target_and_trials_joint_ou(
     x_target: np.ndarray,
     ell_true: float,
-    m_eps: float,
+    nsr: float,
     n_trials: int,
     n_train: int,
     seed: int,
@@ -204,17 +220,14 @@ def sample_fixed_target_and_trials_joint_ou(
       2. sample the stationary OU path jointly on the target grid and all
          training points;
       3. compute acceptance diagnostics using only the target-grid path;
-      4. if accepted, keep both the target-grid values and the corresponding
-         exact latent training values, then add independent uniform noise.
+      4. if accepted, add independent Gaussian noise at the training and test
+         points, then clip only the training responses to [-1, 1].
 
-    Thus y_clean  is the exact finite-dimensional OU draw at the random training covariates. The
-    latent target itself is left on its original GP scale. Its sup-norm in the
-    bounded-response model is approximated on the union of the target mesh and
-    all sampled training locations. This guarantees that every simulated
-    response obeys |y_i| <= 1 when 0 <= m_eps < 1.
+    Before optional target rejection, the latent path has covariance
+    sigma_gen**2 * k_gen with a deterministic sigma_gen. The test responses are
+    noisy draws, and the latent target-grid values define the excursion truth.
     """
-    if not (0.0 <= m_eps < 1.0):
-        raise ValueError("m_eps must satisfy 0 <= m_eps < 1")
+    sigma_gen, sigma_xi = generating_scales(nsr)
     if ell_true <= 0:
         raise ValueError("ell_true must be positive")
     if n_trials <= 0:
@@ -240,35 +253,20 @@ def sample_fixed_target_and_trials_joint_ou(
     # rejection attempts. This keeps the accepted target and all datasets tied
     # to a single fixed latent function while accepting/rejecting only on the
     # target-grid diagnostics.
-    design_rng = np.random.default_rng(seed + 1)
+    design_seed, path_seed, noise_seed = np.random.SeedSequence(seed).spawn(3)
+    design_rng = np.random.default_rng(design_seed)
     x_trains = [np.sort(design_rng.uniform(0.0, 1.0, size=n_train)) for _ in range(n_trials)]
     all_points = np.concatenate([x_target] + x_trains)
     n_target = len(x_target)
 
-    path_rng = np.random.default_rng(seed)
+    path_rng = np.random.default_rng(path_seed)
     last_diag: dict | None = None
     accepted: tuple[np.ndarray, list[np.ndarray], dict] | None = None
     attempts_to_use = max_attempts if target_reject else 1
 
     for attempt in range(1, attempts_to_use + 1):
-        f_all_raw = sample_stationary_ou_values(all_points, ell_true, path_rng)
-        f_target_raw = f_all_raw[:n_target]
-        # Include the training locations in the mesh approximation of
-        # ||f_*||_infty.  Using only x_target could let an inter-mesh training
-        # value exceed the declared response bound after rescaling.
-        max_abs = float(np.max(np.abs(f_all_raw)))
-        scale = 0.0 if max_abs <= 1e-14 else (1.0 - m_eps) / max_abs
-        # Keep f_* itself as the original GP draw. Only the response signal is
-        # normalised, as in y=(1-M_xi)f_*(x)/||f_*||_infty+xi.
-        f_target = f_target_raw
-
-        offset = n_target
-        y_clean_trains: list[np.ndarray] = []
-        for x_train in x_trains:
-            m = len(x_train)
-            y_clean_trains.append(scale * f_all_raw[offset:offset + m])
-            offset += m
-
+        f_all = sigma_gen * sample_stationary_ou_values(all_points, ell_true, path_rng)
+        f_target = f_all[:n_target]
         diag = excursion_diagnostics(f_target, weights, threshold)
         last_diag = diag
         if target_reject:
@@ -281,6 +279,7 @@ def sample_fixed_target_and_trials_joint_ou(
             accept = True
 
         if accept:
+            y_clean_trains = list(f_all[n_target:].reshape(n_trials, n_train))
             target_diag = {k: v for k, v in diag.items() if k != "indicator"}
             target_diag.update({
                 "target_sampling_method": "joint_ou_target_grid_and_training_points",
@@ -312,8 +311,9 @@ def sample_fixed_target_and_trials_joint_ou(
     trials = build_trials_from_clean_values(
         x_trains=x_trains,
         y_clean_trains=y_clean_trains,
-        m_eps=m_eps,
-        seed=seed + 2,
+        f_target=f_target,
+        sigma_xi=sigma_xi,
+        rng=np.random.default_rng(noise_seed),
     )
     return f_target, target_diag, trials
 
@@ -558,14 +558,13 @@ def parse_float_list(text_or_parts: str | list[str]) -> list[float]:
     return vals
 
 
-def make_tagged_out_prefix(out_prefix: Path, seed: int, m_eps: float, create_dir: bool = True) -> Path:
-    """Return output prefix in excursion_set_bce_iou_results with seed/M tag in the name."""
+def make_tagged_out_prefix(out_prefix: Path, seed: int, nsr: float, create_dir: bool = True) -> Path:
+    """Return the output prefix tagged by seed and amplitude NSR."""
     outdir = Path("excursion_set_bce_iou_results")
     if create_dir:
         outdir.mkdir(parents=True, exist_ok=True)
-    m_tag = f"{m_eps:g}"
     base_name = out_prefix.name
-    tag = f"seed{seed}_M{m_tag}"
+    tag = f"seed{seed}_nsr{nsr}"
     if tag not in base_name:
         base_name = f"{base_name}_{tag}"
     return outdir / base_name
@@ -749,9 +748,9 @@ def sample_prior_average_pairs(
     n_train: int,
     x_target: np.ndarray,
     ell_true: float,
-    m_eps: float,
+    nsr: float,
     threshold: float,
-    seed: int,
+    seed: int | np.random.SeedSequence,
     M_Y: float = 1.0,
     target_reject: bool = False,
     target_reject_volume_min: float = 0.1,
@@ -770,21 +769,22 @@ def sample_prior_average_pairs(
     """
     if n_pairs <= 0:
         raise ValueError("n_pairs must be positive")
+    if not np.isfinite(M_Y) or M_Y < _TRAIN_RESPONSE_BOUND:
+        raise ValueError("M_Y must be finite and at least 1 for training responses clipped to [-1, 1]")
     weights = trapezoid_weights(x_target)
     pairs: list[dict] = []
 
-    iterator = range(n_pairs)
+    seed_sequence = seed if isinstance(seed, np.random.SeedSequence) else np.random.SeedSequence(seed)
+    iterator = seed_sequence.spawn(n_pairs)
     if tqdm is not None:
         iterator = tqdm(iterator, desc="sample_pairs", unit="pair", dynamic_ncols=True)
 
-    for pair_idx in iterator:
-        # Use separated seeds so that each pair has an independent design, path,
-        # and noise draw while remaining reproducible from the top-level seed.
-        pair_seed = int(seed + 10007 * pair_idx)
+    for pair_idx, pair_sequence in enumerate(iterator):
+        pair_seed = int(pair_sequence.generate_state(1, dtype=np.uint64)[0])
         f_target, target_diag, trials = sample_fixed_target_and_trials_joint_ou(
             x_target=x_target,
             ell_true=ell_true,
-            m_eps=m_eps,
+            nsr=nsr,
             n_trials=1,
             n_train=n_train,
             seed=pair_seed,
@@ -800,12 +800,6 @@ def sample_prior_average_pairs(
         )
         trial = trials[0]
         observed_max = float(np.max(np.abs(trial["y_train"])))
-        if observed_max > M_Y + 1e-12 * max(1.0, M_Y):
-            raise ValueError(
-                "Generated responses violate the declared DP response bound: "
-                f"pair={pair_idx}, max |y_i|={observed_max:.12g} > "
-                f"M_Y={M_Y:.12g}."
-            )
         s_true = true_excursion_indicator(f_target, threshold).astype(float)
         true_volume = float(np.dot(weights, s_true))
         pairs.append(
@@ -820,6 +814,7 @@ def sample_prior_average_pairs(
                 "y_train": trial["y_train"],
                 "y_clean": trial["y_clean"],
                 "noise": trial["noise"],
+                "y_test": trial["y_test"],
                 "observed_response_max": observed_max,
             }
         )
@@ -834,7 +829,7 @@ def evaluate_distribution_candidates_prior_average(
     n_train: int,
     n_target_grid: int,
     ell_true: float,
-    m_eps: float,
+    nsr: float,
     threshold: float,
     stage: str,
     bce_clip: float = 1e-6,
@@ -965,7 +960,7 @@ def evaluate_distribution_candidates_prior_average(
                     "n_target_grid": n_target_grid,
                     "ell_true": ell_true,
                     "ell_model": ell_model,
-                    "m_eps": m_eps,
+                    "nsr": nsr,
                     "threshold": threshold,
                     "r": r,
                     "sigma": sigma,
@@ -1908,12 +1903,12 @@ def build_main_text_median_iqr_table(
     priv_row: pd.Series | None,
     uncon_diag: dict | None,
     priv_diag: dict | None,
-    m_xi: float,
+    nsr: float,
     epsilon_threshold: float = 10.0,
     one_path_threshold_c: float | None = None,
     one_path_threshold_tuned: bool = False,
 ) -> tuple[pd.DataFrame, dict]:
-    """Build exactly one M_xi column of the paper table."""
+    """Build one amplitude-NSR column of the paper table."""
     if uncon_row is None or priv_row is None or uncon_diag is None or priv_diag is None:
         empty = pd.DataFrame(columns=["metric", "value"])
         return empty, {}
@@ -1936,8 +1931,7 @@ def build_main_text_median_iqr_table(
     rel_iou_vs_hard_map[hard_mask] = 1.0 - one_path_priv[hard_mask] / hard_den[hard_mask]
 
     summaries = {
-        "m_xi": {"scalar": float(m_xi)},
-        "nsr": {"scalar": float(m_xi / (1.0 - m_xi))},
+        "nsr": {"scalar": float(nsr)},
         "epsilon_unconstrained": {"scalar": float(uncon_row.get("epsilon", np.nan))},
         "deff_unconstrained": median_iqr_summary(uncon_raw["effective_dim"]),
         "deff_private": median_iqr_summary(priv_raw["effective_dim"]),
@@ -1957,8 +1951,7 @@ def build_main_text_median_iqr_table(
 
     epsilon_label = f"{epsilon_threshold:g}"
     rows = [
-        (r"$M_\xi$", f"{m_xi:g}"),
-        ("NSR", f"{m_xi / (1.0 - m_xi):.2f}"),
+        ("NSR", f"{nsr:g}"),
         (r"$\varepsilon$, unconstrained", _fmt_scalar(summaries["epsilon_unconstrained"]["scalar"], "epsilon")),
         (r"$d_{\rm eff}$, unconstrained", _fmt_median_iqr(summaries["deff_unconstrained"], "deff")),
         (rf"$d_{{\rm eff}}$, $\varepsilon<{epsilon_label}$", _fmt_median_iqr(summaries["deff_private"], "deff")),
@@ -2027,7 +2020,7 @@ def run_prior_average_grid_search(
     ell_values: list[float],
     r_values: list[float],
     sigma_values: list[float],
-    m_eps: float,
+    nsr: float,
     threshold: float,
     seed: int,
     out_prefix: Path,
@@ -2055,22 +2048,32 @@ def run_prior_average_grid_search(
     tune_one_path_threshold: bool = False,
     one_path_threshold_radius: float = 0.5,
     one_path_threshold_grid_size: int = 101,
+    n_eval_pairs: int | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray, list[dict]]:
+    n_eval = n_pairs if n_eval_pairs is None else n_eval_pairs
+    if n_eval <= 0:
+        raise ValueError("n_eval_pairs must be positive")
+    sigma_gen, sigma_xi = generating_scales(nsr)
+    response_generation = {
+        "nsr": float(nsr),
+        "sigma_gen": sigma_gen,
+        "sigma_xi": sigma_xi,
+        "training_response_clip": [-_TRAIN_RESPONSE_BOUND, _TRAIN_RESPONSE_BOUND],
+    }
     x_target = np.linspace(0.0, 1.0, n_target_grid)
     out_prefix.parent.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"Sampling {n_pairs} independent (f_*, D) pairs "
-        f"with n_train={n_train}, ell_true={ell_true:g}, M={m_eps:g}."
+        f"Sampling {n_pairs} independent (f_*, D) pairs for hyperparameter search "
+        f"with n_train={n_train}, ell_true={ell_true:g}, NSR={nsr:g}, "
+        f"sigma_gen={sigma_gen:.6g}, sigma_xi={sigma_xi:.6g}."
     )
-    pairs, pair_summary = sample_prior_average_pairs(
-        n_pairs=n_pairs,
+    pair_sampling_args = dict(
         n_train=n_train,
         x_target=x_target,
         ell_true=ell_true,
-        m_eps=m_eps,
+        nsr=nsr,
         threshold=threshold,
-        seed=seed,
         M_Y=M_Y,
         target_reject=target_reject,
         target_reject_volume_min=target_reject_volume_min,
@@ -2080,8 +2083,14 @@ def run_prior_average_grid_search(
         target_reject_min_mean_component_width=target_reject_min_mean_component_width,
         target_reject_max_attempts=target_reject_max_attempts,
     )
+    # Separate seed namespaces for search, cutoff validation, and evaluation.
+    tuning_pairs, pair_summary = sample_prior_average_pairs(
+        n_pairs=n_pairs,
+        seed=np.random.SeedSequence(seed, spawn_key=(0,)),
+        **pair_sampling_args,
+    )
     print(
-        "Target pool summary: "
+        "Hyperparameter search pool summary: "
         f"volume median={pair_summary['true_excursion_volume']['median']:.4f}, "
         f"components median={pair_summary['true_excursion_components']['median']:.1f}, "
         f"mean width median={pair_summary['true_excursion_component_width_mean']['median']:.4f}."
@@ -2091,12 +2100,12 @@ def run_prior_average_grid_search(
     print(f"\n=== Coarse prior-average posterior-distribution BCE search: {len(coarse_distribution_candidates)} candidates ===")
     coarse_distribution_df = evaluate_distribution_candidates_prior_average(
         candidates=coarse_distribution_candidates,
-        pairs=pairs,
+        pairs=tuning_pairs,
         x_target=x_target,
         n_train=n_train,
         n_target_grid=n_target_grid,
         ell_true=ell_true,
-        m_eps=m_eps,
+        nsr=nsr,
         threshold=threshold,
         stage="coarse_prior_average_distribution_bce",
         bce_clip=bce_clip,
@@ -2131,12 +2140,12 @@ def run_prior_average_grid_search(
         )
         refined_round_df = evaluate_distribution_candidates_prior_average(
             candidates=refined_distribution_candidates,
-            pairs=pairs,
+            pairs=tuning_pairs,
             x_target=x_target,
             n_train=n_train,
             n_target_grid=n_target_grid,
             ell_true=ell_true,
-            m_eps=m_eps,
+            nsr=nsr,
             threshold=threshold,
             stage="refined_prior_average_distribution_bce_round1",
             bce_clip=bce_clip,
@@ -2169,12 +2178,12 @@ def run_prior_average_grid_search(
         )
         private_round_df = evaluate_distribution_candidates_prior_average(
             candidates=private_refined_candidates,
-            pairs=pairs,
+            pairs=tuning_pairs,
             x_target=x_target,
             n_train=n_train,
             n_target_grid=n_target_grid,
             ell_true=ell_true,
-            m_eps=m_eps,
+            nsr=nsr,
             threshold=threshold,
             stage=f"private_refined_prior_average_distribution_bce_round{refine_round}",
             bce_clip=bce_clip,
@@ -2209,7 +2218,7 @@ def run_prior_average_grid_search(
     )
     selected_for_single_path = estimate_single_path_iou_for_distribution_rows_pairs(
         rows=selected_for_single_path,
-        pairs=pairs,
+        pairs=tuning_pairs,
         x_target=x_target,
         threshold=threshold,
         n_draws_per_pair=(0 if tune_one_path_threshold else n_single_path_iou_draws),
@@ -2229,6 +2238,7 @@ def run_prior_average_grid_search(
     main_text_pairwise_df = pd.DataFrame()
     main_text_table_summaries: dict = {}
     validation_pair_summary = None
+    evaluation_pair_summary = None
     main_text_threshold_tuning: dict = {
         "enabled": bool(tune_final_thresholds or tune_one_path_threshold),
         "analytic_probability_cutoff_enabled": bool(tune_final_thresholds),
@@ -2262,30 +2272,9 @@ def run_prior_average_grid_search(
             )
             validation_pairs, validation_pair_summary = sample_prior_average_pairs(
                 n_pairs=n_validation,
-                n_train=n_train,
-                x_target=x_target,
-                ell_true=ell_true,
-                m_eps=m_eps,
-                threshold=threshold,
-                seed=validation_seed,
-                M_Y=M_Y,
-                target_reject=target_reject,
-                target_reject_volume_min=target_reject_volume_min,
-                target_reject_volume_max=target_reject_volume_max,
-                target_reject_max_components=target_reject_max_components,
-                target_reject_min_component_width=target_reject_min_component_width,
-                target_reject_min_mean_component_width=target_reject_min_mean_component_width,
-                target_reject_max_attempts=target_reject_max_attempts,
+                seed=np.random.SeedSequence(validation_seed, spawn_key=(1,)),
+                **pair_sampling_args,
             )
-            main_pair_seeds = {int(pair["seed"]) for pair in pairs}
-            validation_pair_seeds = {
-                int(pair["seed"]) for pair in validation_pairs
-            }
-            if main_pair_seeds & validation_pair_seeds:
-                raise ValueError(
-                    "validation_seed_offset creates overlap between main and "
-                    "validation pair seeds; choose a different offset"
-                )
             main_text_threshold_tuning["validation_seed"] = validation_seed
             main_text_threshold_tuning["n_validation_pairs"] = n_validation
 
@@ -2332,7 +2321,7 @@ def run_prior_average_grid_search(
             top3_distribution_private_df["validation_one_path_iou_mean"] = np.nan
             top3_distribution_private_df["validation_path_threshold_at_boundary"] = False
             candidate_tunings: list[dict] = []
-            main_pair_path_evaluations: list[pd.DataFrame] = []
+            search_pair_path_evaluations: list[pd.DataFrame] = []
             # Use common random numbers across candidates to reduce Monte Carlo
             # noise in the highest-IoU comparison.
             path_validation_seed = int(validation_seed + 500001)
@@ -2356,22 +2345,22 @@ def run_prior_average_grid_search(
                 top3_distribution_private_df.at[
                     idx, "validation_path_threshold_at_boundary"
                 ] = bool(tuning["selected_at_grid_boundary"])
-                main_eval = estimate_single_path_iou_for_distribution_rows_pairs(
+                search_eval = estimate_single_path_iou_for_distribution_rows_pairs(
                     rows=pd.DataFrame([candidate_row]),
-                    pairs=pairs,
+                    pairs=tuning_pairs,
                     x_target=x_target,
                     threshold=float(tuning["path_value_threshold_c"]),
                     n_draws_per_pair=n_single_path_iou_draws,
                     seed=seed + single_path_iou_seed_offset,
                     n_release_paths=1,
                 )
-                main_pair_path_evaluations.append(main_eval)
+                search_pair_path_evaluations.append(search_eval)
 
-            main_path_source = pd.concat(
-                main_pair_path_evaluations, ignore_index=True
+            search_path_source = pd.concat(
+                search_pair_path_evaluations, ignore_index=True
             )
             top3_distribution_private_df = _copy_single_path_estimates(
-                top3_distribution_private_df, main_path_source
+                top3_distribution_private_df, search_path_source
             )
             for tuning in candidate_tunings:
                 mask = (
@@ -2415,9 +2404,9 @@ def run_prior_average_grid_search(
             )
             main_text_threshold_tuning["private_reference"] = selected_private_tuning
             print(
-                "  Selected the private row by its sampled-path IoU on the main "
-                f"search pairs, using its validation-tuned c={priv_path_threshold:.4g}; "
-                f"main-pair mean IoU={float(main_text_priv_row['single_path_iou_mean']):.4f}, "
+                "  Selected the private row by its sampled-path IoU on the "
+                f"search pairs, using its validation-tuned c={priv_path_threshold:.4g}. "
+                f"Search mean IoU={float(main_text_priv_row['single_path_iou_mean']):.4f}, "
                 f"validation mean IoU="
                 f"{float(main_text_priv_row['validation_one_path_iou_mean']):.4f}."
             )
@@ -2433,10 +2422,16 @@ def run_prior_average_grid_search(
                 "selection": "fixed_c_equals_t",
             }
 
-        print("\nComputing pair-level median[IQR] diagnostics for the main-text table...")
+        print(f"\nSampling {n_eval} held-out (f_*, D) pairs for final evaluation...")
+        evaluation_pairs, evaluation_pair_summary = sample_prior_average_pairs(
+            n_pairs=n_eval,
+            seed=np.random.SeedSequence(seed, spawn_key=(2,)),
+            **pair_sampling_args,
+        )
+        print("Computing pair-level median[IQR] diagnostics on the held-out pairs...")
         main_text_uncon_diag = evaluate_candidate_pairwise_for_main_table(
             row=main_text_uncon_row,
-            pairs=pairs,
+            pairs=evaluation_pairs,
             x_target=x_target,
             threshold=threshold,
             bce_clip=bce_clip,
@@ -2449,7 +2444,7 @@ def run_prior_average_grid_search(
         )
         main_text_priv_diag = evaluate_candidate_pairwise_for_main_table(
             row=main_text_priv_row,
-            pairs=pairs,
+            pairs=evaluation_pairs,
             x_target=x_target,
             threshold=threshold,
             bce_clip=bce_clip,
@@ -2465,13 +2460,13 @@ def run_prior_average_grid_search(
             main_text_priv_row,
             main_text_uncon_diag,
             main_text_priv_diag,
-            m_xi=m_eps,
+            nsr=nsr,
             epsilon_threshold=epsilon_threshold,
             one_path_threshold_c=priv_path_threshold,
             one_path_threshold_tuned=tune_one_path_threshold,
         )
         main_text_pairwise_df = build_paper_pairwise_frame(
-            pairs=pairs,
+            pairs=evaluation_pairs,
             uncon_diag=main_text_uncon_diag,
             priv_diag=main_text_priv_diag,
         )
@@ -2493,12 +2488,15 @@ def run_prior_average_grid_search(
                 "experiment_type": "prior_average_over_independent_fstar_D_pairs",
                 "distribution_objective": "expected_integrated_binary_cross_entropy_over_pairs",
                 "selection_protocol": (
-                    "unconstrained: lowest epsilon among the three lowest-average-BCE "
-                    "rows; private: highest sampled-path IoU among the three lowest-"
-                    "average-BCE rows satisfying epsilon below the budget"
+                    "On the search pairs, choose the lowest epsilon among the three "
+                    "lowest-average-BCE unconstrained rows. Among the three lowest-"
+                    "average-BCE rows below the privacy budget, choose the highest "
+                    "sampled-path IoU."
                 ),
                 "pair_pool_summary": pair_summary,
                 "validation_pair_pool_summary": validation_pair_summary,
+                "evaluation_pair_pool_summary": evaluation_pair_summary,
+                "response_generation": response_generation,
                 "target_sampling_method": "joint_ou_target_grid_and_training_points_per_pair",
                 "target_training_values": "joint_ou_no_interpolation",
                 "target_rejection_sampling": bool(target_reject),
@@ -2553,6 +2551,8 @@ def run_prior_average_grid_search(
         top3_npy_path,
         {
             "experiment_type": "prior_average_over_independent_fstar_D_pairs",
+            "response_generation": response_generation,
+            "evaluation_pair_pool_summary": evaluation_pair_summary,
             "epsilon_threshold": epsilon_threshold,
             "epsilon_delta": epsilon_delta,
             "epsilon_L": epsilon_L,
@@ -2576,7 +2576,7 @@ def run_prior_average_grid_search(
     )
     print(f"Saved prior-average top-3 choices to: {top3_npy_path}")
 
-    print("\nTop 3 refined prior-average posterior-distribution choices by BCE:")
+    print("\nTop 3 refined choices by BCE on the hyperparameter search pairs:")
     for i, row in enumerate(top3_distribution_df.to_dict(orient="records"), start=1):
         print(
             f"  {i}. ell={row['ell_model']:g}, r={row['r']:g}, "
@@ -2587,7 +2587,7 @@ def run_prior_average_grid_search(
             f"volume_MAE={row['volume_abs_err_mean']:.4f}"
         )
 
-    print(f"\nTop 3 refined prior-average choices by BCE among epsilon<{epsilon_threshold:g}:")
+    print(f"\nTop 3 refined choices by BCE on the search pairs among epsilon<{epsilon_threshold:g}:")
     for i, row in enumerate(top3_distribution_private_df.to_dict(orient="records"), start=1):
         print(
             f"  {i}. ell={row['ell_model']:g}, r={row['r']:g}, "
@@ -2634,10 +2634,10 @@ def run_prior_average_grid_search(
             else:
                 print(f"  one-path release: fixed path-value cutoff c=t={threshold:g}")
 
-        print("\nMain-text median [IQR] table:")
+        print("\nHeld-out evaluation median [IQR] table:")
         print(main_text_table_df.to_string(index=False))
 
-    return coarse_distribution_df, refined_distribution_df, x_target, pairs
+    return coarse_distribution_df, refined_distribution_df, x_target, tuning_pairs
 
 
 # ----------------------------
@@ -2648,28 +2648,33 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Prior-average coarse-to-refined posterior-distribution BCE search "
-            "over independent accepted (f_*,D) pairs. This script selects one "
-            "global hyperparameter setting by average BCE, rather than running "
-            "a separate per-target oracle grid search."
+            "over independent (f_*, D) pairs, followed by held-out evaluation "
+            "of the selected settings."
         )
     )
     parser.add_argument("--n-train", type=int, default=100)
     parser.add_argument("--n-target-grid", type=int, default=800)
     parser.add_argument("--ell-true", type=float, default=1.0)
-    parser.add_argument("--ell-model", type=str, nargs="+", default=["0.08,0.13,0.2,0.25,0.35,0.5,0.6,0.75,1"])
-    parser.add_argument("--r-values", type=str, nargs="+", default=["0.05,0.1,0.2,0.5,1,2,5"])
-    parser.add_argument("--sigma-values", type=str, nargs="+", default=["0,0.1,0.5,1,2,5"])
+    parser.add_argument("--ell-model", type=str, nargs="+", default=["0.05,0.08,0.13,0.2,0.25,0.35,0.5,0.6,0.75"])
+    parser.add_argument("--r-values", type=str, nargs="+", default=["0.1,0.2,0.5,1,2,5,6,7"])
+    parser.add_argument("--sigma-values", type=str, nargs="+", default=["0.1,0.3,0.5,0.7,1"])
     parser.add_argument(
         "--n-pairs",
         type=int,
         default=None,
-        help="number of independent accepted (f_*,D) pairs to average over",
+        help="number of independent (f_*, D) pairs used for hyperparameter search",
     )
     parser.add_argument(
         "--n-trials",
         type=int,
         default=1000,
         help="backwards-compatible alias for --n-pairs when --n-pairs is not supplied",
+    )
+    parser.add_argument(
+        "--n-eval-pairs",
+        type=int,
+        default=None,
+        help="number of held-out evaluation pairs, defaulting to --n-pairs",
     )
     parser.add_argument(
         "--n-posterior-draws",
@@ -2696,12 +2701,17 @@ def main() -> None:
         default=100000,
         help="seed offset for post-hoc one-path IoU Monte Carlo draws",
     )
-    parser.add_argument("--m-eps", "--m-xi", dest="m_eps", type=float, default=0.5)
+    parser.add_argument(
+        "--nsr",
+        type=float,
+        default=1.0,
+        help="amplitude noise-to-signal ratio sigma_xi / sigma_gen (default 1)",
+    )
     parser.add_argument(
         "--M-Y",
         type=float,
         default=1.0,
-        help="declared absolute response bound used by the tightened Exp-1D accountant",
+        help="privacy accountant response bound, which must be at least 1",
     )
     parser.add_argument("--threshold", type=float, default=0.0)
     parser.add_argument("--top-k-coarse", type=int, default=3)
@@ -2749,6 +2759,7 @@ def main() -> None:
     parser.add_argument(
         "--target-reject",
         action="store_true",
+        default = True,
         help="rejection-sample f_* until it satisfies resolvability constraints",
     )
     parser.add_argument(
@@ -2766,13 +2777,13 @@ def main() -> None:
     parser.add_argument(
         "--target-reject-max-components",
         type=int,
-        default=None,
+        default=13,
         help="maximum accepted number of excursion components when --target-reject is enabled",
     )
     parser.add_argument(
         "--target-reject-min-component-width",
         type=float,
-        default=0.0,
+        default=0.05,
         help="minimum accepted positive component width when --target-reject is enabled",
     )
     parser.add_argument(
@@ -2856,19 +2867,13 @@ def main() -> None:
     ell_values = parse_float_list(args.ell_model)
     r_values = parse_float_list(args.r_values)
     sigma_values = parse_float_list(args.sigma_values)
-    out_prefix = make_tagged_out_prefix(Path(args.out_prefix), args.seed, args.m_eps, create_dir=False)
+    out_prefix = make_tagged_out_prefix(Path(args.out_prefix), args.seed, args.nsr, create_dir=False)
     print(f"Outputs will use prefix: {out_prefix}")
 
     if n_pairs <= 0:
         raise ValueError("n_pairs must be positive")
     if args.n_validation_pairs is not None and args.n_validation_pairs <= 0:
         raise ValueError("n_validation_pairs must be positive")
-    if args.validation_seed_offset == 0:
-        raise ValueError("validation_seed_offset must be nonzero so validation is separate")
-    if not (0.0 < args.m_eps < 1.0):
-        raise ValueError("m_xi/m_eps must lie in (0,1)")
-    if args.M_Y <= 0:
-        raise ValueError("M_Y must be positive")
     if any(e <= 0 for e in ell_values):
         raise ValueError("all ell_model values must be positive")
     if any(r <= 0 for r in r_values):
@@ -2914,7 +2919,7 @@ def main() -> None:
     if args.tune_one_path_threshold:
         print(
             "One-path post-processing: tune the sampled-function cutoff c on "
-            "the separate validation pairs, then report on the untouched main pairs."
+            "the separate validation pairs, then report on the held-out evaluation pairs."
         )
     else:
         print("One-path post-processing: fixed c=t (default).")
@@ -2927,7 +2932,7 @@ def main() -> None:
         ell_values=ell_values,
         r_values=r_values,
         sigma_values=sigma_values,
-        m_eps=args.m_eps,
+        nsr=args.nsr,
         threshold=args.threshold,
         seed=args.seed,
         out_prefix=out_prefix,
@@ -2955,6 +2960,7 @@ def main() -> None:
         tune_one_path_threshold=args.tune_one_path_threshold,
         one_path_threshold_radius=args.one_path_threshold_radius,
         one_path_threshold_grid_size=args.one_path_threshold_grid_size,
+        n_eval_pairs=args.n_eval_pairs,
     )
 
 

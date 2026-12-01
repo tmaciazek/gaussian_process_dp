@@ -33,13 +33,13 @@ python gridsearch_1Dexp_excursion_set_nll.py \
 ```
 
 ## 2D Excursion Set Experiments
-To recreate the 2D excurion set results for $M_\xi=0.5$ just set `--M-xi 0.5` below. 
+To recreate the 2D excurion set results at the desired NSR just change `--nsr` below.
 ```
-python run_2d_excursion_gp_private_sigmoid_smoothed.py --M-xi 0.5
+python run_2d_excursion_gp_private_sigmoid_smoothed.py --n-data 1000 --nsr 0.5
 ```
 Then, to reproduce the corresponding column of Table 4 in Appendix D run 
 ```
-python summarise_fixed_2d_excursion_hyperparams.py --M-xi 0.5
+python summarise_fixed_2d_excursion_hyperparams.py --n-data 1000 --n-worlds 100 --nsr 0.5
 ```
 
 ## London Property Sales Experiment

@@ -20,8 +20,8 @@ validation sample. After selection, the script draws a held-out pool of
 (D, f_*) pairs and reports medians and interquartile ranges on that pool.
 Private one-path utility is estimated using repeated posterior draws per pair.
 
-Privacy is calculated through the tightened 1D-exponential accountant in
-dp_utils.py
+Privacy is calculated through dp_utils.py with the unit-diagonal and
+1D-exponential mean refinements.
 """
 
 from __future__ import annotations
@@ -74,11 +74,13 @@ except ImportError as exc:  # pragma: no cover - fail only if accounting is used
     _DP_UTILS_IMPORT_ERROR = exc
 else:
     _loaded_accountant_version = getattr(_dp_utils, "ACCOUNTANT_VERSION", None)
-    if _loaded_accountant_version != _REQUIRED_DP_ACCOUNTANT_VERSION:
+    if (
+        _loaded_accountant_version != _REQUIRED_DP_ACCOUNTANT_VERSION
+        or not callable(getattr(_dp_utils, "rdp_bound_components", None))
+    ):
         _DP_UTILS_IMPORT_ERROR = ImportError(
-            "dp_utils.py does not provide the required tightened accountant "
-            f"version {_REQUIRED_DP_ACCOUNTANT_VERSION!r}; found "
-            f"{_loaded_accountant_version!r}."
+            "This script requires dp_utils.py with the unit-diagonal and "
+            "1D-exponential mean refinements."
         )
         _dp_utils = None
     else:
@@ -89,8 +91,8 @@ def _require_tight_dp_utils():
     """Return the tightened accountant module or raise a targeted error."""
     if _dp_utils is None:
         raise ImportError(
-            "Could not load the tightened accountant from dp_utils.py. Place "
-            "the current dp_utils.py beside this script."
+            "Place the updated dp_utils.py with the unit-diagonal mean "
+            "refinements beside this script (or on PYTHONPATH)."
         ) from _DP_UTILS_IMPORT_ERROR
     return _dp_utils
 
@@ -632,7 +634,7 @@ def epsilon_for_distribution_candidate(
     L: int,
     M_Y: float = 1.0,
 ) -> float:
-    """Compute the tightened 1D exponential-kernel DP bound for one candidate."""
+    """Compute epsilon with the unit-diagonal 1D exponential-kernel bound."""
     if sigma <= 0.0:
         return float("inf")
     dp = _require_tight_dp_utils()
@@ -2479,6 +2481,7 @@ def run_prior_average_grid_search(
                 "dp_model": "exp_1d",
                 "dp_response_bound_M_Y": M_Y,
                 "dp_accountant_version": _REQUIRED_DP_ACCOUNTANT_VERSION,
+                "dp_unit_diagonal_mean_refinement": True,
                 "private_refine_rounds": private_refine_rounds,
                 "n_single_path_iou_draws": n_single_path_iou_draws,
                 "release_L": int(epsilon_L),
@@ -2528,6 +2531,7 @@ def run_prior_average_grid_search(
             "dp_model": "exp_1d",
             "dp_response_bound_M_Y": M_Y,
             "dp_accountant_version": _REQUIRED_DP_ACCOUNTANT_VERSION,
+            "dp_unit_diagonal_mean_refinement": True,
             "private_refine_rounds": private_refine_rounds,
             "n_single_path_iou_draws": n_single_path_iou_draws,
             "release_L": int(epsilon_L),

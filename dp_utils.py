@@ -2,11 +2,13 @@
 
 Only the tightened bounds are implemented:
 
-* the signed rank-two covariance term;
+* the exact RDP order cutoff for unit-diagonal kernels;
+* the signed rank-two covariance term with the sharp relative covariance scale;
 * the improved RDP-to-DP conversion;
 * the minimum of the coupled, operator, and spectral generic sensitivity bounds;
-* the factor-two-improved fixed-RKHS-response sensitivity; and
-* the bounded-mean refinement for the 1D exponential kernel.
+* the sharp common-core covariance comparison for unit-diagonal kernels; and
+* the weighted-residual mean bounds for bounded responses, fixed noiseless
+  RKHS responses, and the one-dimensional exponential kernel.
 
 The optional ``eta`` parameter is the scale of an independent draw from the
 GP prior added to the posterior draw.  For ``eta > 0`` the tightened enhanced
@@ -37,8 +39,26 @@ def _validate_common(n: int, r: float, kappa: float) -> None:
 def v_n(n: int, r: float, kappa: float) -> float:
     """Return V_n(r) = 1 - kappa^2 (n-1)/(n-1+r^2)."""
     _validate_common(n, r, kappa)
-    value = 1.0 - kappa * kappa * (n - 1.0) / (n - 1.0 + r * r)
-    return min(1.0, max(0.0, value))
+    q = r * r
+    core_size = n - 1
+    return (q + core_size * (1.0 - kappa) * (1.0 + kappa)) / (core_size + q)
+
+
+def tau_star(n: int, r: float, kappa: float) -> float:
+    """Return 1/(alpha_crit - 1) for a unit-diagonal kernel with inf |k| = kappa."""
+    _validate_common(n, r, kappa)
+    q = r * r
+    # Solve q(n+q) tau^2 = (1-kappa^2)(1+n tau) directly to avoid
+    # subtracting n from the square root in the formula for alpha_crit.
+    coefficient = (1.0 - kappa) * (1.0 + kappa) / q / (n + q)
+    half_linear = 0.5 * n * coefficient
+    return half_linear + math.hypot(half_linear, math.sqrt(coefficient))
+
+
+def alpha_crit(n: int, r: float, kappa: float) -> float:
+    """Return the upper order, exact for repeatable inputs and the kernel infimum."""
+    tau = tau_star(n, r, kappa)
+    return 1.0 + 1.0 / tau if tau > 0.0 else math.inf
 
 
 def phi_from_v(r: float, v: float) -> float:
@@ -63,15 +83,16 @@ def tau_tilde(
     sigma: float,
     eta: float = 0.0,
 ) -> float:
-    """Return the covariance parameter for the enhanced mechanism."""
+    """Return the relative covariance bound after adding independent prior noise."""
     if sigma <= 0.0:
         raise ValueError("sigma must be positive")
     if eta < 0.0:
         raise ValueError("eta must be nonnegative")
-    v = v_n(n, r, kappa)
-    return sigma * sigma * v / (
-        sigma * sigma * r * r + eta * eta * (v + r * r)
-    )
+    tau = tau_star(n, r, kappa)
+    # The prior dominates both posterior covariances. Combining this
+    # with K_D - K_D' <= tau K_D' gives the attenuated relative bound.
+    noise_ratio = eta / sigma
+    return tau / (1.0 + noise_ratio * noise_ratio * (1.0 + tau))
 
 
 def _coupled_supremum_upper(
@@ -206,7 +227,7 @@ def delta_n_exp_1d(
     kappa: float,
     M_Y: float = 1.0,
 ) -> float:
-    """Return the O(1) 1D-exponential sensitivity 4 M_Y sqrt(Phi_n)."""
+    """Return the O(1) 1D-exponential sensitivity 2 M_Y sqrt(2 Phi_n)."""
     if M_Y < 0.0:
         raise ValueError("M_Y must be nonnegative")
     return 4.0 * M_Y * math.sqrt(phi_n(n, r, kappa)/2.)
@@ -222,12 +243,184 @@ def psi_alpha_tight(alpha: float, tau: float) -> float:
         return 0.0
 
     a = alpha - 1.0
-    if a * tau >= 1.0:
+    beta = a * tau
+    if beta >= 1.0 or alpha >= 1.0 + 1.0 / tau:
         return math.inf
-    argument = alpha * a * tau * tau / (1.0 + tau)
-    if argument >= 1.0:
+    if beta > 0.5:
+        # The factored log keeps the small distance to the pole explicit.
+        log_argument = math.log1p(-beta) + math.log1p(beta / (1.0 + tau))
+    else:
+        log_argument = math.log1p(-beta * ((beta + tau) / (1.0 + tau)))
+    return -log_argument / (2.0 * a)
+
+
+def _unit_diagonal_mean_bound(
+    *,
+    alpha: float,
+    n: int,
+    r: float,
+    kappa: float,
+    sigma: float,
+    sensitivity: float,
+    tau: float,
+    model: str | None,
+    M_Y: float | None,
+    rkhs_norm: float | None,
+) -> float:
+    """Return the best applicable ordinary-mechanism mean refinement."""
+    a = r * r
+    s = alpha - 1.0
+    beta = s * tau
+    if beta >= 1.0 or (tau > 0.0 and alpha >= 1.0 + 1.0 / tau):
         return math.inf
-    return -math.log1p(-argument) / (2.0 * a)
+
+    m = n + s
+    gap = (1.0 - kappa) * (1.0 + kappa)
+    ridge_fraction = a / (a + m)
+    # Factor H(s) = a - s U(s) at the exact cutoff. This also applies at
+    # kappa = 1, where tau and beta vanish and the order range is unbounded.
+    denominator = (
+        a * ((a + n) / (a + m)) * (1.0 - beta)
+        * (1.0 + beta / (1.0 + n * tau))
+    )
+
+    # In the extremal design the common-core variances are h and V.
+    # If t_plus and t_minus are the two rank-update eigenvalues,
+    # det(I-T) = (a+alpha*h) H(s) / [(a+h)(a+V)].
+    # Use (1-t_minus)/det(I-T) to avoid subtracting t_plus from one.
+    h = a / (a + (n - 1))
+    V = v_n(n, r, kappa)
+    positive = alpha * (V / (a + V))
+    negative = s * (h / (a + h))
+    trace = V / (a + V) + s * (a / (a + h)) * ((1.0 - h) * gap / (a + V))
+    discriminant = math.hypot(
+        trace, 2.0 * math.sqrt(positive) * math.sqrt(negative) * math.sqrt(gap / V)
+    )
+    inverse_scale = (
+        (1.0 + 0.5 * (discriminant - trace))
+        * ((a + h) / (a + alpha * h)) * ((a + V) / denominator)
+    )
+    mean = 0.5 * alpha * (sensitivity / sigma) ** 2 * inverse_scale
+
+    if model == "rkhs" and rkhs_norm is not None:
+        regular = (V / (a + V)) * (alpha * V / (a + alpha * V))
+        residual_squared = gap + (kappa * ridge_fraction) ** 2
+        rkhs_mean = 0.5 * (rkhs_norm / sigma) ** 2 * (
+            regular + residual_squared / denominator
+        )
+        return min(mean, rkhs_mean)
+
+    if model in {"generic", "exp_1d"} and M_Y is not None:
+        if M_Y == 0.0:
+            return 0.0
+        b = 1.0 + kappa * (m / (a + m))
+        pole_term = b * b / denominator
+        v_peak = min(V, a / math.sqrt(alpha))
+        regular_factor = (alpha * v_peak / (a + alpha * v_peak)) / (a + v_peak)
+        bounded_mean = 0.5 * (M_Y / sigma) ** 2 * (
+            regular_factor * (1.0 + math.sqrt(n - 1) / r) ** 2
+            + pole_term + (m / s) / a
+        )
+        mean = min(mean, bounded_mean)
+        if model == "exp_1d":
+            # Evaluate a - s(1-kappa) as H(s) + s[U(s)-(1-kappa)].
+            exp_denominator = denominator + s * kappa * (1.0 - kappa + kappa * ridge_fraction)
+            exp_mean = 0.5 * (M_Y / sigma) ** 2 * (
+                4.0 * regular_factor + max(4.0 / exp_denominator, pole_term)
+            )
+            mean = min(mean, exp_mean)
+
+    return mean
+
+
+def rdp_bound_components(
+    *,
+    alpha: float,
+    v: float,
+    r: float,
+    sigma: float,
+    sensitivity: float,
+    eta: float = 0.0,
+    pointwise_sensitivity: float | None = None,
+    tau: float | None = None,
+    n: int | None = None,
+    kappa: float | None = None,
+    model: str | None = None,
+    M_Y: float | None = None,
+    rkhs_norm: float | None = None,
+) -> tuple[float, float]:
+    """Return the covariance and mean contributions to the one-draw RDP bound.
+
+    Supply ``n`` and ``kappa = inf |k|`` for the unit-diagonal refinements.
+    For eta=0, select the response-model refinement with ``model`` and its
+    ``M_Y`` or ``rkhs_norm``. The mean is the smallest applicable upper
+    bound, including the supplied common-core and optional pointwise bounds.
+    Calls without ``n`` and ``kappa`` support the variance-based accounting API.
+    """
+    if r <= 0.0 or sigma <= 0.0:
+        raise ValueError("r and sigma must be positive")
+    if eta < 0.0 or sensitivity < 0.0:
+        raise ValueError("eta and sensitivity must be nonnegative")
+    if pointwise_sensitivity is not None and pointwise_sensitivity < 0.0:
+        raise ValueError("pointwise_sensitivity must be nonnegative")
+    if pointwise_sensitivity is not None and eta != 0.0:
+        raise ValueError("the pointwise refinement is implemented only for eta=0")
+    if (n is None) != (kappa is None):
+        raise ValueError("n and kappa must be supplied together")
+    if model is not None and model not in {"generic", "rkhs", "exp_1d"}:
+        raise ValueError("model must be 'generic', 'rkhs', or 'exp_1d'")
+    if M_Y is not None and M_Y < 0.0:
+        raise ValueError("M_Y must be nonnegative")
+    if rkhs_norm is not None and rkhs_norm < 0.0:
+        raise ValueError("rkhs_norm must be nonnegative")
+
+    q = r * r
+    core_scale = sigma * sigma * q / (q + v) + eta * eta
+    unit_tau = tau_star(n, r, kappa) if n is not None and kappa is not None else None
+    if tau is None:
+        if unit_tau is None:
+            tau = sigma * sigma * v / ((q + v) * core_scale)
+        elif eta == 0.0:
+            tau = unit_tau
+        else:
+            tau = tau_tilde(n, r, kappa, sigma, eta)
+    if tau < 0.0:
+        raise ValueError("tau must be nonnegative")
+    alpha_limit = 1.0 + 1.0 / tau if tau > 0.0 else math.inf
+    if not (1.0 < alpha < alpha_limit):
+        return math.inf, math.inf
+
+    a = alpha - 1.0
+    margin = 1.0 - a * tau
+    if margin <= 0.0:
+        return math.inf, math.inf
+    d2 = sensitivity * sensitivity
+    mean = alpha / (2.0 * core_scale * margin) * d2
+
+    if pointwise_sensitivity is not None:
+        denominator = q - a * v
+        if denominator > 0.0:
+            directional2 = min(v * d2, pointwise_sensitivity**2)
+            pointwise_mean = alpha / (2.0 * sigma * sigma) * (
+                d2 + alpha * directional2 / denominator
+            )
+            mean = min(mean, pointwise_mean)
+
+    if eta == 0.0 and unit_tau is not None:
+        mean = min(mean, _unit_diagonal_mean_bound(
+            alpha=alpha,
+            n=n,
+            r=r,
+            kappa=kappa,
+            sigma=sigma,
+            sensitivity=sensitivity,
+            tau=unit_tau,
+            model=model,
+            M_Y=M_Y,
+            rkhs_norm=rkhs_norm,
+        ))
+
+    return psi_alpha_tight(alpha, tau), mean
 
 
 def rdp_bound_tight(
@@ -239,53 +432,19 @@ def rdp_bound_tight(
     sensitivity: float,
     eta: float = 0.0,
     pointwise_sensitivity: float | None = None,
+    tau: float | None = None,
+    n: int | None = None,
+    kappa: float | None = None,
+    model: str | None = None,
+    M_Y: float | None = None,
+    rkhs_norm: float | None = None,
 ) -> float:
-    """Return the tightened one-draw RDP bound.
-
-    ``pointwise_sensitivity`` activates the bounded-mean refinement.  It is
-    currently used only for the ordinary (eta=0) 1D exponential mechanism.
-    """
-    if r <= 0.0 or sigma <= 0.0:
-        raise ValueError("r and sigma must be positive")
-    if eta < 0.0 or sensitivity < 0.0:
-        raise ValueError("eta and sensitivity must be nonnegative")
-    if pointwise_sensitivity is not None and pointwise_sensitivity < 0.0:
-        raise ValueError("pointwise_sensitivity must be nonnegative")
-
-    q = r * r
-    tau = sigma * sigma * v / (
-        sigma * sigma * q + eta * eta * (v + q)
+    """Return the sum of the bounds from ``rdp_bound_components``."""
+    covariance, mean = rdp_bound_components(
+        alpha=alpha, v=v, r=r, sigma=sigma, sensitivity=sensitivity,
+        eta=eta, pointwise_sensitivity=pointwise_sensitivity, tau=tau,
+        n=n, kappa=kappa, model=model, M_Y=M_Y, rkhs_norm=rkhs_norm,
     )
-    if tau == 0.0:
-        return 0.0
-    if not (1.0 < alpha < 1.0 + 1.0 / tau):
-        return math.inf
-
-    covariance = psi_alpha_tight(alpha, tau)
-    a = alpha - 1.0
-    d2 = sensitivity * sensitivity
-
-    if pointwise_sensitivity is not None:
-        if eta != 0.0:
-            raise ValueError(
-                "the pointwise refinement is implemented only for eta=0"
-            )
-        denominator = q - a * v
-        if denominator <= 0.0:
-            return math.inf
-        directional2 = min(v * d2, pointwise_sensitivity**2)
-        mean = alpha / (2.0 * sigma * sigma) * (
-            d2 + alpha * directional2 / denominator
-        )
-    else:
-        denominator = (
-            sigma * sigma * (q - a * v)
-            + eta * eta * (v + q)
-        )
-        if denominator <= 0.0:
-            return math.inf
-        mean = alpha / 2.0 * (v + q) / denominator * d2
-
     return covariance + mean
 
 
@@ -379,11 +538,18 @@ def _minimize_over_beta(
     if finite_indices.size == 0:
         return math.inf, math.nan
 
-    ordered = finite_indices[np.argsort(values[finite_indices])]
-    candidates: list[tuple[float, float]] = [
-        (float(values[index]), float(grid[index])) for index in ordered[:5]
-    ]
-    for index in ordered[:5]:
+    best = finite_indices[np.argmin(values[finite_indices])]
+    candidates = [(float(values[best]), float(grid[best]))]
+    previous = np.r_[math.inf, values[:-1]]
+    following = np.r_[values[1:], math.inf]
+    # Different mean bounds can be active at different orders. Refine each
+    # sampled local minimum of the envelope.
+    local_minima = np.flatnonzero(
+        np.isfinite(values)
+        & (values <= previous) & (values <= following)
+        & ((values < previous) | (values < following))
+    )
+    for index in local_minima:
         lo = float(grid[max(0, index - 1)])
         hi = float(grid[min(len(grid) - 1, index + 1)])
         if hi > lo:
@@ -475,7 +641,7 @@ def epsilon_for_delta(
         pointwise = 2.0 * M_Y if model == "exp_1d" else None
     tau = tau_tilde(n, r, kappa, sigma, eta)
 
-    if tau == 0.0:
+    if tau == 0.0 and sensitivity == 0.0:
         details: dict[str, float | str | tuple[float, float]] = {
             "Model": model,
             "Epsilon": 0.0,
@@ -491,9 +657,15 @@ def epsilon_for_delta(
         }
         return details if return_details else 0.0
 
-    def objective(beta: float) -> float:
-        alpha = 1.0 + beta / tau
-        rho = rdp_bound_tight(
+    def order(beta: float) -> float:
+        if tau == 0.0:
+            # Constant kernels have an unbounded order range and can still
+            # leak through a response-dependent posterior mean.
+            return 1.0 + beta / (1.0 - beta)
+        return 1.0 + beta / tau
+
+    def rdp_at_order(alpha: float) -> float:
+        return rdp_bound_tight(
             alpha=alpha,
             v=v,
             r=r,
@@ -501,10 +673,21 @@ def epsilon_for_delta(
             sensitivity=sensitivity,
             eta=eta,
             pointwise_sensitivity=pointwise,
+            tau=tau,
+            n=n,
+            kappa=kappa,
+            model=model,
+            M_Y=M_Y,
+            rkhs_norm=rkhs_norm,
         )
+
+    def objective(beta: float) -> float:
+        alpha = order(beta)
+        if alpha <= 1.0:
+            return math.inf
         return improved_rdp_to_dp(
             alpha=alpha,
-            rdp_epsilon=rho,
+            rdp_epsilon=rdp_at_order(alpha),
             L=L,
             delta=delta,
         )
@@ -516,29 +699,21 @@ def epsilon_for_delta(
         xatol=xatol,
     )
     epsilon = max(0.0, epsilon)
-    alpha = 1.0 + beta / tau
-    rho = rdp_bound_tight(
-        alpha=alpha,
-        v=v,
-        r=r,
-        sigma=sigma,
-        sensitivity=sensitivity,
-        eta=eta,
-        pointwise_sensitivity=pointwise,
-    )
+    alpha = order(beta)
+    rho = rdp_at_order(alpha)
 
     details = {
         "Model": model,
         "Epsilon": epsilon,
         "Delta": delta,
         "OptimalAlpha": alpha,
-        "OptimalBeta": beta,
+        "OptimalBeta": beta if tau > 0.0 else 0.0,
         "RDPAtOptimalAlpha": rho,
         "Vn": v,
         "PhiN": phi_from_v(r, v),
         "DeltaN": sensitivity,
         "Tau": tau,
-        "AlphaRange": (1.0, 1.0 + 1.0 / tau),
+        "AlphaRange": (1.0, 1.0 + 1.0 / tau if tau > 0.0 else math.inf),
     }
     return details if return_details else epsilon
 
@@ -552,6 +727,7 @@ def log10_epsilon_for_delta(**kwargs) -> float:
 
 __all__ = [
     "ACCOUNTANT_VERSION",
+    "alpha_crit",
     "delta_n_exp_1d",
     "delta_n_generic",
     "delta_n_rkhs",
@@ -562,7 +738,9 @@ __all__ = [
     "phi_from_v",
     "phi_n",
     "psi_alpha_tight",
+    "rdp_bound_components",
     "rdp_bound_tight",
+    "tau_star",
     "tau_tilde",
     "v_n",
 ]

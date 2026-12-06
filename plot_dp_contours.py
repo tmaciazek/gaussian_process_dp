@@ -1,12 +1,12 @@
-"""Create the three-panel contour figure using only tightened DP bounds.
+"""Compare three DP bounds for GP posterior sampling.
 
 Panels:
-    1. generic bounded-response log10(epsilon);
-    2. fixed-RKHS-response or 1D-exponential-kernel log10(epsilon);
-    3. generic epsilon quotient for eta=sigma versus the baseline eta.
+    1. general bounded-diagonal kernel with bounded responses;
+    2. unit-diagonal kernel with bounded responses;
+    3. unit-diagonal kernel with fixed noiseless RKHS responses.
 
-The default baseline is eta=0.  Both PDF and PNG figures and the underlying
-NumPy arrays are saved.
+The panels share a log10(epsilon) scale. PDF and PNG figures and the
+underlying NumPy arrays are saved.
 """
 
 from __future__ import annotations
@@ -23,21 +23,16 @@ from matplotlib import cm, patheffects, ticker
 
 
 def _load_dp_utils() -> ModuleType:
-    """Load the tightened utility module."""
-    directory = Path(__file__).resolve().parent
-    candidates = ("dp_utils.py", )
-    for filename in candidates:
-        path = directory / filename
-        if path.is_file():
-            spec = importlib.util.spec_from_file_location("gp_dp_utils_tight", path)
-            if spec is None or spec.loader is None:
-                continue
+    """Load the unit-diagonal accountant next to this script."""
+    path = Path(__file__).resolve().with_name("dp_utils.py")
+    if path.is_file():
+        spec = importlib.util.spec_from_file_location("gp_dp_utils_tight", path)
+        if spec is not None and spec.loader is not None:
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
-            if getattr(module, "ACCOUNTANT_VERSION", None) == "tight-rdp-2026-09":
+            if hasattr(module, "rdp_bound_components"):
                 return module
-    names = ", ".join(candidates)
-    raise ImportError(f"Could not find a tightened DP utility module: {names}")
+    raise ImportError("Place the updated dp_utils.py beside this script.")
 
 
 DP = _load_dp_utils()
@@ -53,12 +48,16 @@ def _sensitivity_curves(
     tolerance: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     generic = np.empty(len(rs), dtype=float)
+    unit_diagonal = np.empty(len(rs), dtype=float)
     coupled = np.empty(len(rs), dtype=float)
     operator = np.empty(len(rs), dtype=float)
     rkhs = np.empty(len(rs), dtype=float)
-    exp_1d = np.empty(len(rs), dtype=float)
 
     for index, r in enumerate(rs):
+        # With kappa=0 the generic sensitivity formulas use only V_n <= 1.
+        generic[index] = DP.delta_n_generic(
+            n=n, r=float(r), kappa=0.0, M_Y=M_Y, tolerance=tolerance,
+        )
         components = DP.generic_sensitivity_components(
             n=n,
             r=float(r),
@@ -68,21 +67,44 @@ def _sensitivity_curves(
         )
         coupled[index] = components["coupled"]
         operator[index] = components["operator"]
-        generic[index] = components["minimum"]
+        unit_diagonal[index] = components["minimum"]
         rkhs[index] = DP.delta_n_rkhs(
             n=n,
             r=float(r),
             kappa=kappa,
             rkhs_norm=rkhs_norm,
         )
-        exp_1d[index] = DP.delta_n_exp_1d(
-            n=n,
-            r=float(r),
-            kappa=kappa,
-            M_Y=M_Y,
-        )
 
-    return generic, coupled, operator, rkhs, exp_1d
+    return generic, unit_diagonal, coupled, operator, rkhs
+
+
+def _generic_epsilon(
+    *,
+    r: float,
+    sigma: float,
+    sensitivity: float,
+    L: int,
+    delta: float,
+    beta_safety: float,
+    grid_size: int,
+    xatol: float,
+) -> float:
+    """Convert the variance-based RDP bound using V_n,V_{n+1} <= 1."""
+    variance_bound = 1.0
+    tau = variance_bound / (r * r)
+
+    def objective(beta: float) -> float:
+        alpha = 1.0 + beta / tau
+        if alpha <= 1.0:
+            return math.inf
+        rdp = DP.rdp_bound_tight(
+            alpha=alpha, v=variance_bound, r=r, sigma=sigma,
+            sensitivity=sensitivity, tau=tau,
+        )
+        return DP.improved_rdp_to_dp(alpha=alpha, rdp_epsilon=rdp, L=L, delta=delta)
+
+    epsilon, _ = DP._minimize_over_beta(objective, beta_safety, grid_size, xatol)
+    return max(0.0, epsilon)
 
 
 def compute_epsilon_grids(
@@ -90,11 +112,10 @@ def compute_epsilon_grids(
     sigmas: np.ndarray,
     rs: np.ndarray,
     generic_sensitivity: np.ndarray,
-    middle_sensitivity: np.ndarray,
-    middle_model: str,
+    unit_diagonal_sensitivity: np.ndarray,
+    rkhs_sensitivity: np.ndarray,
     n: int,
     kappa: float,
-    eta_baseline: float,
     L: int,
     delta_dp: float,
     M_Y: float,
@@ -103,11 +124,11 @@ def compute_epsilon_grids(
     alpha_grid_size: int,
     xatol: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute generic, selected middle-panel, and enhanced generic grids."""
+    """Compute the general, unit-diagonal, and RKHS epsilon grids."""
     shape = (len(rs), len(sigmas))
-    generic_baseline = np.empty(shape, dtype=float)
-    middle_baseline = np.empty(shape, dtype=float)
-    generic_eta_sigma = np.empty(shape, dtype=float)
+    epsilon_generic = np.empty(shape, dtype=float)
+    epsilon_unit_diagonal = np.empty(shape, dtype=float)
+    epsilon_rkhs = np.empty(shape, dtype=float)
 
     total = len(rs) * len(sigmas)
     completed = 0
@@ -116,44 +137,37 @@ def compute_epsilon_grids(
     for i, r in enumerate(rs):
         for j, sigma in enumerate(sigmas):
             common = dict(
-                n=n,
                 r=float(r),
-                kappa=kappa,
                 sigma=float(sigma),
                 L=L,
                 delta=delta_dp,
-                M_Y=M_Y,
                 beta_safety=beta_safety,
                 grid_size=alpha_grid_size,
                 xatol=xatol,
-                return_details=False,
+            )
+            epsilon_generic[i, j] = _generic_epsilon(
+                **common,
+                sensitivity=float(generic_sensitivity[i]),
             )
 
-            generic_baseline[i, j] = DP.epsilon_for_delta(
-                **common,
+            unit_diagonal = dict(common, n=n, kappa=kappa, M_Y=M_Y)
+            epsilon_unit_diagonal[i, j] = DP.epsilon_for_delta(
+                **unit_diagonal,
                 model="generic",
-                eta=eta_baseline,
-                sensitivity_override=float(generic_sensitivity[i]),
+                sensitivity_override=float(unit_diagonal_sensitivity[i]),
             )
-            middle_baseline[i, j] = DP.epsilon_for_delta(
-                **common,
-                model=middle_model,
+            epsilon_rkhs[i, j] = DP.epsilon_for_delta(
+                **unit_diagonal,
+                model="rkhs",
                 rkhs_norm=rkhs_norm,
-                eta=eta_baseline,
-                sensitivity_override=float(middle_sensitivity[i]),
-            )
-            generic_eta_sigma[i, j] = DP.epsilon_for_delta(
-                **common,
-                model="generic",
-                eta=float(sigma),
-                sensitivity_override=float(generic_sensitivity[i]),
+                sensitivity_override=float(rkhs_sensitivity[i]),
             )
             completed += 1
 
         if (i + 1) % report_every == 0 or i + 1 == len(rs):
             print(f"Finished {completed}/{total} parameter pairs")
 
-    return generic_baseline, middle_baseline, generic_eta_sigma
+    return epsilon_generic, epsilon_unit_diagonal, epsilon_rkhs
 
 
 def _positive_log10(values: np.ndarray) -> np.ndarray:
@@ -204,7 +218,8 @@ def _add_epsilon_panel(
                 contours,
                 fmt=labels,
                 inline=False,
-                fontsize=12,
+                use_clabeltext=True,
+                fontsize=17,
             )
             for label in label_artists:
                 # A narrow halo keeps the text legible
@@ -215,7 +230,7 @@ def _add_epsilon_panel(
                     ]
                 )
 
-    ax.set_title(title, fontsize=18)
+    ax.set_title(title, fontsize=22)
     return filled
 
 
@@ -235,8 +250,8 @@ def _configure_axes(
     for ax in axes:
         ax.set_xscale("log")
         ax.set_yscale("log")
-        ax.set_xlabel(r"$\sigma$", fontsize=18)
-        ax.tick_params(axis="both", labelsize=12)
+        ax.set_xlabel(r"$\sigma$", fontsize=22)
+        ax.tick_params(axis="both", labelsize=18)
         if sigma_ticks.size:
             ax.xaxis.set_major_locator(ticker.FixedLocator(sigma_ticks))
             ax.xaxis.set_major_formatter(ticker.FormatStrFormatter("%g"))
@@ -244,30 +259,20 @@ def _configure_axes(
             ax.yaxis.set_major_locator(ticker.FixedLocator(r_ticks))
             ax.yaxis.set_major_formatter(ticker.FormatStrFormatter("%g"))
 
-    axes[0].set_ylabel(r"$r$", fontsize=18)
+    axes[0].set_ylabel(r"$r$", fontsize=22)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Plot three GP-posterior DP panels with tightened bounds."
+        description="Compare general, unit-diagonal, and RKHS GP-posterior DP bounds."
     )
-    parser.add_argument("--n", type=int, default=100)
-    parser.add_argument("--kappa", type=float, default=math.sqrt(0.1))
-    parser.add_argument("--eta", type=float, default=0.0,
-                        help="baseline eta; default 0")
+    parser.add_argument("--n", type=int, default=1000)
+    parser.add_argument("--kappa", type=float, default=math.sqrt(0.1),
+                        help="kernel correlation floor for the two unit-diagonal panels")
     parser.add_argument("--L", type=int, default=1)
     parser.add_argument("--delta-dp", type=float, default=1e-4)
     parser.add_argument("--M-Y", type=float, default=1.0)
     parser.add_argument("--rkhs-norm", type=float, default=1.0)
-    parser.add_argument(
-        "--middle-panel",
-        choices=("rkhs", "exp-1d"),
-        default="rkhs",
-        help=(
-            "bound shown in the middle panel: fixed-RKHS responses "
-            "(default) or the specialized 1D exponential-kernel bound"
-        ),
-    )
 
     parser.add_argument("--sigma-min", type=float, default=0.1)
     parser.add_argument("--sigma-max", type=float, default=10.0)
@@ -281,7 +286,7 @@ def main() -> None:
     parser.add_argument("--sensitivity-tolerance", type=float, default=1e-10)
 
     parser.add_argument("--output-prefix", type=str,
-                        default="dp_contours_tighter_three_panel")
+                        default="dp_plots")
     parser.add_argument("--dpi", type=int, default=250)
     args = parser.parse_args()
 
@@ -291,11 +296,6 @@ def main() -> None:
         parser.error("require 0 < --sigma-min < --sigma-max")
     if args.r_min <= 0 or args.r_max <= args.r_min:
         parser.error("require 0 < --r-min < --r-max")
-    if args.middle_panel == "exp-1d" and args.eta != 0.0:
-        parser.error(
-            "--middle-panel exp-1d requires --eta 0 because its pointwise "
-            "mean refinement is implemented for the ordinary mechanism"
-        )
 
     sigmas = np.logspace(
         np.log10(args.sigma_min), np.log10(args.sigma_max), args.num_grid
@@ -303,8 +303,8 @@ def main() -> None:
     rs = np.logspace(np.log10(args.r_min), np.log10(args.r_max), args.num_grid)
     sigma_mesh, r_mesh = np.meshgrid(sigmas, rs)
 
-    print("Computing tightened sensitivity curves...")
-    generic_delta, coupled_delta, operator_delta, rkhs_delta, exp_1d_delta = (
+    print("Computing the sensitivity curves...")
+    generic_delta, unit_diagonal_delta, coupled_delta, operator_delta, rkhs_delta = (
         _sensitivity_curves(
             rs=rs,
             n=args.n,
@@ -315,25 +315,15 @@ def main() -> None:
         )
     )
 
-    if args.middle_panel == "rkhs":
-        middle_model = "rkhs"
-        middle_delta = rkhs_delta
-        middle_title = r"RKHS responses: $f_*\in\mathcal{H}_k$"
-    else:
-        middle_model = "exp_1d"
-        middle_delta = exp_1d_delta
-        middle_title = "1D exponential kernel"
-
-    print("Computing the three tightened epsilon grids...")
-    epsilon_generic, epsilon_middle, epsilon_eta_sigma = compute_epsilon_grids(
+    print("Computing the epsilon grids...")
+    epsilon_generic, epsilon_unit_diagonal, epsilon_rkhs = compute_epsilon_grids(
         sigmas=sigmas,
         rs=rs,
         generic_sensitivity=generic_delta,
-        middle_sensitivity=middle_delta,
-        middle_model=middle_model,
+        unit_diagonal_sensitivity=unit_diagonal_delta,
+        rkhs_sensitivity=rkhs_delta,
         n=args.n,
         kappa=args.kappa,
-        eta_baseline=args.eta,
         L=args.L,
         delta_dp=args.delta_dp,
         M_Y=args.M_Y,
@@ -343,59 +333,17 @@ def main() -> None:
         xatol=args.xatol,
     )
 
-    with np.errstate(divide="ignore", invalid="ignore"):
-        quotient = epsilon_eta_sigma / epsilon_generic
-    quotient = np.where(np.isfinite(quotient) & (quotient > 0.0), quotient, np.nan)
-
-    log_generic = _positive_log10(epsilon_generic)
-    log_middle = _positive_log10(epsilon_middle)
     epsilon_levels = np.arange(0.0, 7.0, 1.0)
     threshold_levels = np.asarray([0.0, 1.0, 2.0])
-    quotient_levels = np.asarray([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
 
     fig, axes = plt.subplots(
         1,
-        3,
-        figsize=(18.0, 5.2),
+        2,
+        figsize=(12.0, 5.2),
         constrained_layout=True,
         sharex=True,
         sharey=True,
     )
-
-    epsilon_filled = _add_epsilon_panel(
-        ax=axes[0],
-        sigma_mesh=sigma_mesh,
-        r_mesh=r_mesh,
-        log10_epsilon=log_generic,
-        levels=epsilon_levels,
-        threshold_levels=threshold_levels,
-        title="Generic responses",
-    )
-    _add_epsilon_panel(
-        ax=axes[1],
-        sigma_mesh=sigma_mesh,
-        r_mesh=r_mesh,
-        log10_epsilon=log_middle,
-        levels=epsilon_levels,
-        threshold_levels=threshold_levels,
-        title=middle_title,
-    )
-
-    quotient_filled = axes[2].contourf(
-        sigma_mesh,
-        r_mesh,
-        quotient,
-        levels=quotient_levels,
-        extend="both",
-        cmap=cm.Greys_r,
-    )
-    baseline_label = "0" if args.eta == 0 else f"{args.eta:g}"
-    axes[2].set_title(
-        rf"Generic: $\varepsilon_{{\eta=\sigma}}/"
-        rf"\varepsilon_{{\eta={baseline_label}}}$",
-        fontsize=18,
-    )
-
     _configure_axes(
         axes,
         sigma_min=args.sigma_min,
@@ -404,17 +352,24 @@ def main() -> None:
         r_max=args.r_max,
     )
 
-    epsilon_bar = fig.colorbar(epsilon_filled, ax=axes[:2], location="right")
-    epsilon_bar.set_label(r"$\log_{10}(\varepsilon)$", fontsize=16)
-    epsilon_bar.ax.tick_params(labelsize=11)
-
-    quotient_bar = fig.colorbar(quotient_filled, ax=axes[2], location="right")
-    quotient_bar.set_label(
-        rf"$\varepsilon_{{\eta=\sigma}}/"
-        rf"\varepsilon_{{\eta={baseline_label}}}$",
-        fontsize=16,
+    panels = (
+        (epsilon_generic, "General kernel\n Bounded responses"),
+        (epsilon_rkhs, "General kernel\n RKHS responses"),
     )
-    quotient_bar.ax.tick_params(labelsize=11)
+    for ax, (epsilon, title) in zip(axes, panels):
+        epsilon_filled = _add_epsilon_panel(
+            ax=ax,
+            sigma_mesh=sigma_mesh,
+            r_mesh=r_mesh,
+            log10_epsilon=_positive_log10(epsilon),
+            levels=epsilon_levels,
+            threshold_levels=threshold_levels,
+            title=title,
+        )
+
+    epsilon_bar = fig.colorbar(epsilon_filled, ax=axes, location="right")
+    epsilon_bar.set_label(r"$\log_{10}(\varepsilon)$", fontsize=18)
+    epsilon_bar.ax.tick_params(labelsize=18)
 
     output_prefix = Path(args.output_prefix)
     output_prefix.parent.mkdir(parents=True, exist_ok=True)
@@ -430,29 +385,23 @@ def main() -> None:
         sigmas=sigmas,
         rs=rs,
         epsilon_generic=epsilon_generic,
-        epsilon_middle=epsilon_middle,
-        epsilon_eta_sigma=epsilon_eta_sigma,
-        epsilon_quotient=quotient,
+        epsilon_middle=epsilon_unit_diagonal,
+        epsilon_unit_diagonal=epsilon_unit_diagonal,
+        epsilon_rkhs=epsilon_rkhs,
         generic_sensitivity=generic_delta,
+        unit_diagonal_sensitivity=unit_diagonal_delta,
         coupled_sensitivity=coupled_delta,
         operator_sensitivity=operator_delta,
         rkhs_sensitivity=rkhs_delta,
-        exp_1d_sensitivity=exp_1d_delta,
         epsilon_levels=epsilon_levels,
-        quotient_levels=quotient_levels,
-        middle_panel=args.middle_panel,
         n=args.n,
         kappa=args.kappa,
-        eta_baseline=args.eta,
         L=args.L,
         delta_dp=args.delta_dp,
         M_Y=args.M_Y,
         rkhs_norm=args.rkhs_norm,
+        accountant_version=DP.ACCOUNTANT_VERSION,
     )
-    if args.middle_panel == "rkhs":
-        saved_arrays["epsilon_rkhs"] = epsilon_middle
-    else:
-        saved_arrays["epsilon_exp_1d"] = epsilon_middle
     np.savez(npz_path, **saved_arrays)
 
     print(f"Saved {pdf_path}")

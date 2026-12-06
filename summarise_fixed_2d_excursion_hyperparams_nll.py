@@ -13,7 +13,7 @@ The public and private 1-path metrics use the same processing:
 Place this file next to:
     run_2d_excursion_gp_private_sigmoid_smoothed_nll.py
     synthetic_pollution_utils.py
-    dp_utils.py
+    dp_utils.py with the unit-diagonal mean refinements
 """
 
 import argparse
@@ -37,11 +37,13 @@ import run_2d_excursion_gp_private_sigmoid_smoothed_nll as base
 
 
 REQUIRED_DP_ACCOUNTANT_VERSION = "tight-rdp-2026-11-spectral"
-if getattr(DP, "ACCOUNTANT_VERSION", None) != REQUIRED_DP_ACCOUNTANT_VERSION:
+if (
+    getattr(DP, "ACCOUNTANT_VERSION", None) != REQUIRED_DP_ACCOUNTANT_VERSION
+    or not callable(getattr(DP, "rdp_bound_components", None))
+):
     raise ImportError(
-        "dp_utils.py does not provide the required tightened accountant "
-        f"version {REQUIRED_DP_ACCOUNTANT_VERSION!r}; found "
-        f"{getattr(DP, 'ACCOUNTANT_VERSION', None)!r}."
+        "Place the updated dp_utils.py with the unit-diagonal mean "
+        "refinements beside this script (or on PYTHONPATH)."
     )
 
 # ---------------------------------------------------------------------
@@ -109,11 +111,11 @@ def tightened_generic_dp_details_2d(
     delta,
     grid_size,
 ):
-    """Return tightened generic-response DP details on the unit square.
+    """Return unit-diagonal DP details for bounded responses on the unit square.
 
     For ``k(x,x') = exp(-||x-x'||/ell)`` on ``[0,1]^2``, the global kernel
     lower bound is ``kappa = exp(-sqrt(2)/ell)``.  The accountant uses the
-    minimum of the coupled, operator and spectral sensitivity bounds, the signed
+    unit-diagonal mean refinement with the common-core bound, the signed
     rank-two covariance bound, and the improved RDP-to-DP conversion.
     """
     if ell <= 0.0:
@@ -146,6 +148,7 @@ def tightened_generic_dp_details_2d(
     details.update(
         {
             "AccountantVersion": REQUIRED_DP_ACCOUNTANT_VERSION,
+            "UnitDiagonalMeanRefinement": True,
             "Domain": "[0,1]^2",
             "Kappa": kappa,
             "SensitivitySource": source,
@@ -629,9 +632,8 @@ def main():
     print(f"  ell={args.private_ell}, r={args.private_r}, sigma={args.private_sigma}")
     print()
 
-    # DP epsilons are deterministic for fixed parameters. Compute them here
-    # through the tightened accountant rather than inheriting a potentially
-    # stale privacy helper from the simulation module.
+    # Recompute both epsilons from the selected hyperparameters, including
+    # when the parameters came from an older grid-search summary.
     dp_public = tightened_generic_dp_details_2d(
         n=args.n_data,
         ell=args.public_ell,
@@ -657,7 +659,7 @@ def main():
     private_under_budget = eps_private < args.epsilon0
     budget_label = f"ε{'<' if private_under_budget else '≥'}{args.epsilon0:g}"
 
-    print(f"DP accountant = {REQUIRED_DP_ACCOUNTANT_VERSION}")
+    print(f"DP accountant = {REQUIRED_DP_ACCOUNTANT_VERSION} (unit-diagonal mean refinement)")
     print(f"epsilon public/unconstrained = {eps_public:.6f}")
     print(
         "  sensitivity public = "
@@ -837,6 +839,7 @@ def main():
         "args": vars(args),
         "loaded_hyperparams_json": getattr(args, "loaded_hyperparams_json", None),
         "dp_accountant_version": REQUIRED_DP_ACCOUNTANT_VERSION,
+        "dp_unit_diagonal_mean_refinement": True,
         "dp_public": dp_public,
         "dp_private": dp_private,
         "response_model": {
@@ -891,6 +894,7 @@ def main():
             epsilon_public=np.array(eps_public),
             epsilon_private=np.array(eps_private),
             dp_accountant_version=np.array(REQUIRED_DP_ACCOUNTANT_VERSION),
+            dp_unit_diagonal_mean_refinement=np.array(True),
             dp_delta_n_public=np.array(dp_public["DeltaN"]),
             dp_delta_n_private=np.array(dp_private["DeltaN"]),
             dp_optimal_alpha_public=np.array(dp_public["OptimalAlpha"]),

@@ -32,7 +32,7 @@ Kernel construction, validation and predictions are batched; dense Cholesky
 still needs quadratic storage. --gp-backend mps selects optional Apple GPU
 float32 computation and checks available operators at startup. CPU float64
 is the default. Fitted/path factors are reused without releasing extra draws.
-Use dp_utils.py with accountant version tight-rdp-2026-11-spectral.
+Use dp_utils.py with the unit-diagonal mean refinements.
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ try:
     import dp_utils
 except ImportError as exc:
     raise ImportError(
-        "Could not import dp_utils.py. Put the tightened dp_utils.py beside "
+        "Could not import dp_utils.py. Put the updated dp_utils.py beside "
         "this script (or on PYTHONPATH)."
     ) from exc
 
@@ -74,12 +74,13 @@ TRAIN_RESPONSE_BOUND = 1.0
 NLL_TIE_DECIMALS = 3
 SELECTION_OBJECTIVE = "mean_validation_posterior_predictive_nll"
 
-if getattr(dp_utils, "ACCOUNTANT_VERSION", None) != REQUIRED_DP_ACCOUNTANT_VERSION:
+if (
+    getattr(dp_utils, "ACCOUNTANT_VERSION", None) != REQUIRED_DP_ACCOUNTANT_VERSION
+    or not callable(getattr(dp_utils, "rdp_bound_components", None))
+):
     raise ImportError(
-        "This script requires the tightened dp_utils.py accountant "
-        f"({REQUIRED_DP_ACCOUNTANT_VERSION!r}); found "
-        f"{getattr(dp_utils, 'ACCOUNTANT_VERSION', None)!r}. Put the current "
-        "dp_utils.py beside this script (or on PYTHONPATH)."
+        "Place the updated dp_utils.py with the unit-diagonal mean "
+        "refinements beside this script (or on PYTHONPATH)."
     )
 
 
@@ -762,7 +763,7 @@ def dp_epsilon_for_params(
     alpha_grid_size: int,
 ) -> float:
     """
-    Return epsilon from the tightened generic-response accountant.
+    Return epsilon with the unit-diagonal bound for bounded responses.
 
     The kernel lower bound is computed on the normalised domain [0,1]^2.
     """
@@ -798,7 +799,7 @@ def dp_epsilon_details_for_params(
     delta: float,
     alpha_grid_size: int,
 ) -> dict:
-    """Return epsilon together with auditable tightened-accountant details."""
+    """Return epsilon and details for the unit-diagonal bounded-response bound."""
     kernel = _GP_CONFIG["kernel"]
     kappa = kernel_unit_square_kappa(ell, kernel)
     coupled, operator, spectral, sensitivity = _generic_sensitivity_components_cached(
@@ -825,6 +826,7 @@ def dp_epsilon_details_for_params(
     details.update(
         {
             "AccountantVersion": dp_utils.ACCOUNTANT_VERSION,
+            "UnitDiagonalMeanRefinement": True,
             "Domain": "[0,1]^2",
             "Kernel": kernel,
             "Kappa": kappa,
@@ -1421,7 +1423,8 @@ def main() -> None:
         raise ValueError("--delta must satisfy 0 < delta < 1.")
     print("DP accounting parameters:")
     print(f"  accountant = {dp_utils.ACCOUNTANT_VERSION}")
-    print(f"  model = {DP_MODEL}, domain = [0,1]^2, kappa(ell) = {DP_KAPPA_FORMULAS[args.gp_kernel]}")
+    print(f"  model = {DP_MODEL} (unit-diagonal mean refinement)")
+    print(f"  domain = [0,1]^2, kappa(ell) = {DP_KAPPA_FORMULAS[args.gp_kernel]}")
     print(f"  eta = {DP_ETA:g}, n = {n_transactions:,}, M_Y = {M_Y_DP:g}, L = {args.L}")
     print(f"  delta = {delta:.6g}, epsilon0 = {args.epsilon0:.6g}", flush=True)
     accounting = dict(
@@ -1688,6 +1691,7 @@ def main() -> None:
             "kappa_formula": DP_KAPPA_FORMULAS[args.gp_kernel],
             "covariance_bound": "signed rank-two",
             "sensitivity_bound": "min(coupled, operator, spectral)",
+            "unit_diagonal_mean_refinement": True,
             "conversion": "improved RDP-to-DP",
             "epsilon0": float(args.epsilon0),
             "delta": float(delta),

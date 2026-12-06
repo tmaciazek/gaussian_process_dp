@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Tune the 2D excursion-set GP by posterior predictive NLL.
 
-Keep synthetic_pollution_utils.py and the tightened dp_utils.py beside this
-script or on PYTHONPATH. The fixed-hyperparameter companion reads its JSON.
+Keep synthetic_pollution_utils.py and the updated dp_utils.py with the
+unit-diagonal mean refinements beside this script or on PYTHONPATH. The
+fixed-hyperparameter companion reads its JSON.
 """
 
 import argparse
@@ -38,12 +39,13 @@ DEFAULT_OUTPUT_DIR = "excursion_2d_population_nll_results"
 SELECTION_OBJECTIVE = "mean_pointwise_posterior_predictive_nll"
 NLL_TIE_DECIMALS = 3
 
-if getattr(dp_utils, "ACCOUNTANT_VERSION", None) != REQUIRED_DP_ACCOUNTANT_VERSION:
+if (
+    getattr(dp_utils, "ACCOUNTANT_VERSION", None) != REQUIRED_DP_ACCOUNTANT_VERSION
+    or not callable(getattr(dp_utils, "rdp_bound_components", None))
+):
     raise ImportError(
-        "This script requires the tightened dp_utils.py accountant "
-        f"({REQUIRED_DP_ACCOUNTANT_VERSION!r}); found "
-        f"{getattr(dp_utils, 'ACCOUNTANT_VERSION', None)!r}. Put the current "
-        "dp_utils.py beside this script (or on PYTHONPATH)."
+        "Place the updated dp_utils.py with the unit-diagonal mean "
+        "refinements beside this script (or on PYTHONPATH)."
     )
 
 
@@ -434,11 +436,10 @@ def _generic_sensitivity_cached(n, ell, r, M_Y):
 
 def dp_epsilon_for_params(n, ell, r, sigma, M_Y, L, delta, alpha_grid_size):
     """
-    Return epsilon from the tightened generic-response accountant.
+    Return epsilon with the unit-diagonal bound for bounded responses.
 
     For k(x,z)=exp(-||x-z||/ell) on [0,1]^2, the global kernel lower
-    bound used by dp_utils.py is kappa=exp(-sqrt(2)/ell). The specialized
-    one-dimensional exponential-kernel refinement is not valid in 2D.
+    bound used by dp_utils.py is kappa=exp(-sqrt(2)/ell).
 
     The Gaussian smoothing later applied to sampled paths is deterministic
     post-processing, so this call uses eta=0 rather than treating that
@@ -1391,6 +1392,7 @@ def save_results_json(
             "eta": DP_ETA,
             "kappa_formula": DP_KAPPA_FORMULA,
             "sensitivity_bound": "min(coupled, operator, spectral)",
+            "unit_diagonal_mean_refinement": True,
             "conversion": "improved RDP-to-DP",
         },
         "public": {
@@ -1703,7 +1705,7 @@ def main():
     print()
     print("DP setup:")
     print(f"  accountant = {dp_utils.ACCOUNTANT_VERSION}")
-    print(f"  model = {DP_MODEL}")
+    print(f"  model = {DP_MODEL} (unit-diagonal mean refinement)")
     print(f"  kappa(ell) = {DP_KAPPA_FORMULA}")
     print(f"  eta = {DP_ETA:g} (path smoothing is post-processing)")
     print(f"  epsilon0 = {args.epsilon0}")
@@ -1893,6 +1895,7 @@ def main():
         "M_Y": args.M_Y,
         "L": args.L,
         "dp_accountant_version": dp_utils.ACCOUNTANT_VERSION,
+        "dp_unit_diagonal_mean_refinement": True,
         "dp_model": DP_MODEL,
         "dp_eta": DP_ETA,
         "dp_kappa_formula": DP_KAPPA_FORMULA,

@@ -99,7 +99,7 @@ python plot_london_dp_transaction_sums.py \
   --no-show
 ```
 
-!!!
+<?
 ## LiRA Membership Inference Attack
 
 Example: to recreate the LiRA attack results for $r=0.1$, $\sigma=0.5$ and $L=3$ posterior draws run the following command:
@@ -148,4 +148,4 @@ python plot_lira_shadow_histograms.py \
   --basename lira_histograms \
   --formats pdf,png
 ```
-!!!
+?>

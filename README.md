@@ -83,8 +83,6 @@ python fit_transactions_gp_excursion_london_private_nll_json.py \
   --n-sample-paths 2 \
   --path-grid-size 100 \
   --path-seed 0 \
-  --chunk-size 256 \
-  --kernel-block-size 256 \
   --gp-backend mps \
   --no-show \
   --centre --norm-aux-bound 2 --out-figure london.pdf

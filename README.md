@@ -58,7 +58,7 @@ First download the [Price Paid Data](https://www.gov.uk/government/statistical-d
 chmod +x download_price_paid_and_postcodes.sh
 ./download_price_paid_and_postcodes.sh
 ```
-To fit the GP hyperparameters run:
+(Optional) To fit the GP hyperparameters run:
 ```
 python fit_transactions_gp_excursion_london_private_nll.py \
   --ppd pp-2017.csv \
@@ -74,7 +74,7 @@ python fit_transactions_gp_excursion_london_private_nll.py \
 ```
 Use --gp-backend cuda for faster calculation on GPU or --gp-backend mps for faster calculation on Apple Metal chip.
 
-Then, apply those hyperparameters to find the excursion set for 2018 data as follows:
+Saved parameters are already provided. Apply those hyperparameters to find the excursion set for 2018 data as follows:
 ```
 python fit_transactions_gp_excursion_london_private_nll_json.py \
   --ppd pp-2018.csv \

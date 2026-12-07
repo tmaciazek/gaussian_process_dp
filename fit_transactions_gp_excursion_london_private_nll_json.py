@@ -4,12 +4,25 @@
 Fit 2018 transactions using hyperparameters selected by predictive NLL and
 cutoffs selected by IoU on public 2017 calibration transactions.
 
+Keep fit_transactions_gp_excursion_london_private_nll_norm.py beside this
+script. Private response normalisation is enabled by default and inherits
+public settings from the calibration JSON. --centre-only (also --center)
+uses only a private mean. Moments are freshly drawn on the full evaluation
+dataset and their Laplace scales use its actual record count.
+Moment budgets are reoptimised for the loaded private GP, with maximum
+epsilon increase 0.5, while respecting the calibration's total epsilon
+threshold when present. --norm-max-increase and --epsilon0 override these
+caps. Default delta is recomputed as n**(-1.1) for the full evaluation
+dataset, rather than reusing the public calibration's delta.
+Predictions and paths are transformed back to original centred log-price
+units before excursion thresholding, smoothing or IoU evaluation.
+
 Every matched transaction is a separate GP observation at its postcode-lookup
 location. Repeated postcodes/coordinates are retained. No spatial training aggregation,
 subsampling, or inducing-point approximation is performed. The optional
 --gp-compress-duplicates flag uses an exact repeated-location likelihood
-identity. Every transaction enters the GP fit with a training response
-clip(log(price_i) - threshold, -1, 1). Excursion labels use the original
+identity. Every transaction enters the GP fit with a privately transformed
+response clipped to [-1, 1]. Excursion labels use the original
 individual-sale indicators 1{log(price_i) > threshold}.
 
 The default background shows original transaction locations as grey dots where
@@ -64,6 +77,7 @@ import json
 import math
 import re
 from functools import lru_cache
+from dataclasses import asdict
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -87,6 +101,13 @@ except ImportError as exc:
         "Could not import dp_utils.py. Put the updated dp_utils.py beside "
         "this script (or on PYTHONPATH)."
     ) from exc
+
+
+from fit_transactions_gp_excursion_london_private_nll_norm import (
+    ResponseTransform, add_response_normalisation_arguments, response_normalisation_from_args,
+    prepare_gp_responses, print_response_normalisation, optimise_response_normalisation,
+    joint_privacy_details,
+)
 
 
 REQUIRED_DP_ACCOUNTANT_VERSION = "tight-rdp-2026-11-spectral"
@@ -697,18 +718,27 @@ def gp_predict_moments(X_train, y_train, X_test, ell, r, chunk_size=256):
 def gp_predict_prob(
     X_train: np.ndarray, y_train: np.ndarray, X_test: np.ndarray,
     ell: float, r: float, sigma: float, chunk_size: int = 256,
+    *, response_transform: ResponseTransform | None = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Batched exact-posterior excursion probabilities, means and variances."""
+    """Original-response excursion probabilities and means; unit-kernel variance."""
+    transform = response_transform or ResponseTransform()
     mean, variance = gp_predict_moments(X_train, y_train, X_test, ell, r, chunk_size)
-    return ndtr(mean / (sigma * np.sqrt(variance))), mean, variance
+    mean = transform.to_response_units(mean)
+    raw_sigma = transform.prediction_sigma(sigma)
+    return ndtr(mean / (raw_sigma * np.sqrt(variance))), mean, variance
 
 
 def gp_sample_paths(
     X_train: np.ndarray, y_train: np.ndarray, X_test: np.ndarray,
     ell: float, r: float, sigma: float, n_samples: int, seed: int, jitter: float = 1e-8,
+    *, response_transform: ResponseTransform | None = None,
 ) -> np.ndarray:
-    """Joint posterior draws; reuse both the training fit and grid-path factor."""
-    return gp_fit(X_train, y_train, ell, r, jitter).sample_paths(X_test, sigma, n_samples, seed, jitter)
+    """Draw in fitting units and restore the entire path before thresholding."""
+    transform = response_transform or ResponseTransform()
+    draws = gp_fit(X_train, y_train, ell, r, jitter).sample_paths(
+        X_test, transform.fitting_sigma(sigma), n_samples, seed, jitter,
+    )
+    return transform.to_response_units(draws)
 
 
 
@@ -796,6 +826,7 @@ def evaluate_private_sample_path_iou(
     grid_shape: Tuple[int, int],
     smooth_sigma: float,
     X_locations: Optional[np.ndarray] = None,
+    response_transform: ResponseTransform | None = None,
 ) -> dict:
     """Score plot-grid-smoothed paths at original transaction locations.
 
@@ -816,7 +847,7 @@ def evaluate_private_sample_path_iou(
     ny, nx = grid_shape
     paths = gp_sample_paths(
         X_train=X_train, y_train=y_train, X_test=X_grid,
-        ell=ell, r=r, sigma=sigma, n_samples=n_paths, seed=seed,
+        ell=ell, r=r, sigma=sigma, n_samples=n_paths, seed=seed, response_transform=response_transform,
     ).reshape(ny, nx, n_paths)
     paths = smooth_path_grids(paths, sigma=smooth_sigma)
     scores = evaluate_grid_excursion_iou(
@@ -884,55 +915,11 @@ def _generic_sensitivity_components_cached(
     )
 
 
-def dp_epsilon_details_for_params(
-    n: int,
-    ell: float,
-    r: float,
-    sigma: float,
-    M_Y: float,
-    L: int,
-    delta: float,
-    alpha_grid_size: int,
-) -> dict:
-    """Return epsilon and details for the unit-diagonal bounded-response bound."""
-    kernel = _GP_CONFIG["kernel"]
-    kappa = kernel_unit_square_kappa(ell, kernel)
-    coupled, operator, spectral, sensitivity = _generic_sensitivity_components_cached(
-        int(n), float(r), kappa, float(M_Y)
-    )
-    sensitivity_bounds = {"coupled": coupled, "operator": operator, "spectral": spectral}
-    source = min(sensitivity_bounds, key=sensitivity_bounds.__getitem__)
-    details = dict(
-        dp_utils.epsilon_for_delta(
-            n=int(n),
-            r=float(r),
-            kappa=kappa,
-            sigma=float(sigma),
-            M_Y=float(M_Y),
-            L=int(L),
-            delta=float(delta),
-            model=DP_MODEL,
-            eta=DP_ETA,
-            sensitivity_override=sensitivity,
-            grid_size=int(alpha_grid_size),
-            return_details=True,
-        )
-    )
-    details.update(
-        {
-            "AccountantVersion": dp_utils.ACCOUNTANT_VERSION,
-            "UnitDiagonalMeanRefinement": True,
-            "Domain": "[0,1]^2",
-            "Kernel": kernel,
-            "Kappa": kappa,
-            "KappaFormula": DP_KAPPA_FORMULAS[kernel],
-            "SensitivitySource": source,
-            "SensitivityCoupled": coupled,
-            "SensitivityOperator": operator,
-            "SensitivitySpectral": spectral,
-        }
-    )
-    return details
+def dp_epsilon_details_for_params(n, ell, r, sigma, M_Y, L, delta, alpha_grid_size,
+                                  *, normalisation=None):
+    return joint_privacy_details(n=n, ell=ell, r=r, sigma=sigma, M_Y=M_Y, L=L,
+                                 delta=delta, alpha_grid_size=alpha_grid_size,
+                                 normalisation=normalisation, kernel=_GP_CONFIG["kernel"])
 
 
 def make_prediction_grid(
@@ -1404,7 +1391,7 @@ def main() -> None:
     parser.add_argument("--postcode-lookup", required=True, help="Path to ONSPD or Code-Point Open CSV with coordinates.")
     parser.add_argument(
         "--hyperparams-json",
-        default="london_transactions_gp_summary.json",
+        default="london_transactions_gp_summary_norm.json",
         help="2017 calibration JSON containing selected hyperparameters and C thresholds.",
     )
     parser.add_argument(
@@ -1431,17 +1418,19 @@ def main() -> None:
         type=float,
         choices=(TRAIN_RESPONSE_BOUND,),
         default=TRAIN_RESPONSE_BOUND,
-        help="Training-response clipping amplitude in centred log-price units.",
+        help="Training-response clipping amplitude in GP fitting units.",
     )
     parser.add_argument(
         "--delta",
         type=float,
         default=None,
         help=(
-            "DP delta. Default: reuse the source JSON value, or use "
-            "n_transactions**(-1.1) if it is absent."
+            "DP delta. Default: recompute from the complete evaluation dataset as "
+            "n_transactions**(-1.1)."
         ),
     )
+    parser.add_argument("--epsilon0", "--epsilon-threshold", type=float,
+                        help="strict combined-DP epsilon cap (default calibration JSON's epsilon0, when present)")
     parser.add_argument(
         "--L",
         type=int,
@@ -1527,12 +1516,13 @@ def main() -> None:
     )
     parser.set_defaults(no_mask_outside_point_support=True)
     parser.add_argument("--chunk-size", type=int, default=256, help="Prediction and validation batch size; all training records are still used.")
-    parser.add_argument("--out-figure", default="london_transactions_gp_minimal_from_json.png")
-    parser.add_argument("--out-boundary", default="london_transactions_gp_boundary_from_json.csv")
-    parser.add_argument("--out-private-boundary", default="london_transactions_gp_private_boundary_from_json.csv")
-    parser.add_argument("--out-transactions", "--out-hexagons", dest="out_transactions", default="london_transactions_gp_transactions_from_json.csv")
-    parser.add_argument("--out-summary", default="london_transactions_gp_from_json_summary.json")
+    parser.add_argument("--out-figure", default="london_transactions_gp_minimal_from_json_norm.png")
+    parser.add_argument("--out-boundary", default="london_transactions_gp_boundary_from_json_norm.csv")
+    parser.add_argument("--out-private-boundary", default="london_transactions_gp_private_boundary_from_json_norm.csv")
+    parser.add_argument("--out-transactions", "--out-hexagons", dest="out_transactions", default="london_transactions_gp_transactions_from_json_norm.csv")
+    parser.add_argument("--out-summary", default="london_transactions_gp_from_json_summary_norm.json")
     parser.add_argument("--no-show", action="store_true", help="Use a non-interactive backend and do not display the figure.")
+    add_response_normalisation_arguments(parser)
     add_gp_computation_arguments(parser)
     args = parser.parse_args()
     if not np.isfinite(args.dot_size) or args.dot_size <= 0:
@@ -1568,6 +1558,9 @@ def main() -> None:
 
     loaded = load_hyperparameters_from_summary(args.hyperparams_json)
     summary_raw = loaded["summary_raw"]
+    normalisation = response_normalisation_from_args(
+        args, saved_settings=summary_raw.get("response_normalisation"),
+    )
     source_kernel = _first_optional(summary_raw, [["gp_computation", "kernel"]], default="exp")
     if args.gp_kernel is None:
         if source_kernel not in tuple(GP_KERNELS):
@@ -1677,16 +1670,10 @@ def main() -> None:
         raise ValueError("Calibration summary is missing public support coordinates; rerun calibration.")
 
     y_raw = transactions["response"].to_numpy(dtype=float)
-    y = np.clip(y_raw, -response_scale, response_scale)
+    # Moment budgets are calibrated below for the complete evaluation dataset.
+    # The moments and transform are drawn only after that calibration.
     labels = transactions["label"].to_numpy(dtype=int)
-    clipped_fraction = float(np.mean(np.abs(y_raw) > response_scale))
     max_abs_raw = float(np.max(np.abs(y_raw)))
-    max_abs_used = float(np.max(np.abs(y)))
-    print(
-        f"Centred response max |y_raw|={max_abs_raw:.4g}; "
-        f"training responses clipped at ±{response_scale:g}. "
-        f"Clipped fraction: {clipped_fraction:.3f}"
-    )
 
     # Recompute privacy from the loaded hyperparameters. In particular, do not
     # trust an epsilon stored by a source JSON that may use an older accountant.
@@ -1721,8 +1708,6 @@ def main() -> None:
     delta = float(
         args.delta
         if args.delta is not None
-        else source_delta
-        if source_delta is not None
         else len(transactions) ** (-1.1)
     )
     release_count = int(args.L if args.L is not None else source_L)
@@ -1739,6 +1724,23 @@ def main() -> None:
         raise ValueError("--alpha-grid-size must be at least 12.")
 
     M_Y_DP = TRAIN_RESPONSE_BOUND
+    epsilon0 = args.epsilon0 if args.epsilon0 is not None else _first_optional(
+        summary_raw, [["dp_accounting", "epsilon0"], ["args", "epsilon0"], ["epsilon0"]],
+    )
+    normalisation, normalisation_budget_reference = optimise_response_normalisation(
+        normalisation, n=len(transactions), ell=private_hp["ell"], r=private_hp["r"],
+        sigma=private_hp["sigma"], M_Y=M_Y_DP, L=release_count, delta=delta,
+        alpha_grid_size=optimizer_grid_size, kernel=args.gp_kernel,
+        epsilon_1=args.norm_epsilon_1, epsilon_2=args.norm_epsilon_2,
+        epsilon0=epsilon0,
+    )
+    # Use fresh private randomness; never reuse the public calibration moments.
+    y, response_transform = prepare_gp_responses(y_raw, normalisation)
+    print_response_normalisation("Full evaluation dataset", normalisation, response_transform, len(transactions))
+    clipped_fraction = float(np.mean(np.abs(response_transform.to_gp_units(y_raw)) > response_scale))
+    max_abs_used = float(np.max(np.abs(y)))
+    print(f"Training responses clipped at ±{response_scale:g} in fitting units; "
+          f"clipped fraction={clipped_fraction:.2%}")
     public_dp_details = dp_epsilon_details_for_params(
         n=len(transactions),
         ell=public_hp["ell"],
@@ -1747,7 +1749,7 @@ def main() -> None:
         M_Y=M_Y_DP,
         L=release_count,
         delta=delta,
-        alpha_grid_size=optimizer_grid_size,
+        alpha_grid_size=optimizer_grid_size, normalisation=normalisation,
     )
     private_dp_details = dp_epsilon_details_for_params(
         n=len(transactions),
@@ -1757,7 +1759,7 @@ def main() -> None:
         M_Y=M_Y_DP,
         L=release_count,
         delta=delta,
-        alpha_grid_size=optimizer_grid_size,
+        alpha_grid_size=optimizer_grid_size, normalisation=normalisation,
     )
     private_epsilon = float(private_dp_details["Epsilon"])
 
@@ -1780,6 +1782,8 @@ def main() -> None:
         f"{private_dp_details['DeltaN']:.6f} "
         f"({private_dp_details['SensitivitySource']})"
     )
+    print(f"  sampling-only private epsilon={private_dp_details['SamplingOnlyEpsilon']:.9g}, "
+          f"normalisation increase={private_dp_details['EpsilonIncrease']:.9g}")
     if source_private_epsilon is not None:
         print(f"  epsilon stored in source JSON = {source_private_epsilon:.6f}")
 
@@ -1824,7 +1828,7 @@ def main() -> None:
         ell=public_hp["ell"],
         r=public_hp["r"],
         sigma=public_hp["sigma"],
-        chunk_size=args.chunk_size,
+        chunk_size=args.chunk_size, response_transform=response_transform,
     )
     # Keep the (optionally smoothed) complete field for IoU. Apply any display
     # support mask only afterwards, so Gaussian filtering never sees mask NaNs.
@@ -1849,7 +1853,7 @@ def main() -> None:
         ell=private_hp["ell"],
         r=private_hp["r"],
         sigma=private_hp["sigma"],
-        chunk_size=args.chunk_size,
+        chunk_size=args.chunk_size, response_transform=response_transform,
     )
     P_private = p_private_grid.reshape(XX.shape)
 
@@ -1890,7 +1894,7 @@ def main() -> None:
         r=private_hp["r"],
         sigma=private_hp["sigma"],
         n_samples=args.n_sample_paths,
-        seed=args.path_seed,
+        seed=args.path_seed, response_transform=response_transform,
     ).reshape(XX_path.shape + (args.n_sample_paths,))
 
     private_sample_path_iou = None
@@ -1908,6 +1912,7 @@ def main() -> None:
             ell=private_hp["ell"], r=private_hp["r"], sigma=private_hp["sigma"],
             n_paths=args.n_iou_paths, seed=iou_seed,
             X_grid=Xpath, grid_shape=XX_path.shape, smooth_sigma=args.smooth_path_sigma,
+            response_transform=response_transform,
         )
         private_sample_path_iou["evaluation_region"] = iou_region
         print("Private one-path IoU on individual transactions inside the plot:")
@@ -2018,7 +2023,7 @@ def main() -> None:
     out_summary = {
         "data_mode": "transactions",
         "gp_computation": gp_computation_metadata(),
-        "privacy_record_unit": "one_transaction_location_and_clipped_response",
+        "privacy_record_unit": "one_original_transaction_location_and_response",
         "training_aggregation": "none",
         "n_training_records": int(len(transactions)),
         "plot_background": args.background,
@@ -2053,7 +2058,12 @@ def main() -> None:
         "support_mask_mode": support_mask_mode,
         "contour_extent": "public_outer_density_support" if args.mask_sparse_outer_region else ("public_calibration_location_support" if support_mask_enabled else "full_public_plotting_domain"),
         "response_scale_B": float(response_scale),
-        "response_transform": "clip(log_price - threshold, -1, 1)",
+        "response_transform": "clip((log_price - threshold - a_private)/s_private, -1, 1)",
+        "response_normalisation": None if normalisation is None else asdict(normalisation),
+        "private_response_transform": asdict(response_transform),
+        "normalisation_budget_reference": normalisation_budget_reference,
+        "normalisation_noise_scales": None if normalisation is None else normalisation.accounting(len(transactions)),
+        "prediction_units": "original_centered_log_price",
         "max_abs_raw_response": max_abs_raw,
         "max_abs_used_response": max_abs_used,
         "clipped_fraction": clipped_fraction,
@@ -2073,10 +2083,13 @@ def main() -> None:
             "unit_diagonal_mean_refinement": True,
             "conversion": "improved RDP-to-DP",
             "delta": delta,
+            "epsilon0": epsilon0,
             "M_Y": M_Y_DP,
             "L": release_count,
             "optimizer_grid_size": optimizer_grid_size,
-            "epsilon_function": "dp_utils.epsilon_for_delta",
+            "epsilon_function": "joint_privacy_details (sampling plus one private moment release)",
+            "delta_source": "explicit" if args.delta is not None else "full_evaluation_n^(-1.1)",
+            "source_calibration_delta": source_delta,
             "n_for_epsilon": int(len(transactions)),
         },
         "dp_public": public_dp_details,

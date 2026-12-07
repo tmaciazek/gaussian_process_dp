@@ -9,11 +9,29 @@ of privacy-feasible anchors. Ties at the best three-decimal NLL are ranked
 by increasing epsilon in the unconstrained search and decreasing epsilon
 below the budget in the constrained search.
 
+Responses are privately normalised separately for the calibration-training
+split and each full-data refit. --centre-only (also --center) subtracts only
+the private mean. Full normalisation uses a public SD multiplier C_s=2,
+SD floor 0.001, and final denominator ceiling s_max=1 by default.
+The GP covariance scale is fixed in original response units by default.
+Probabilities, predictive NLL and sample paths restore original centred
+log-price units before scoring or thresholding at zero.
+
+Moment budgets minimise the geometric mean of the two Laplace scales
+subject to --norm-max-increase=0.5. A public coarse GP reference fixes
+these budgets before drawing one common calibration-training transform.
+The constrained search uses the combined sampling-and-moments bound,
+and also enforces the requested maximum normalisation increase.
+Both n and default delta=n**(-1.1) use the complete target release dataset,
+never the calibration-training split. --n-for-epsilon can set the full
+2018 target count explicitly. Laplace noise always uses the actual number
+of responses in the dataset being normalised.
+
 Every matched transaction is a separate GP observation at its postcode-lookup
 location. Repeated postcodes/coordinates are retained. No spatial training aggregation,
 subsampling, or inducing-point approximation is performed. The optional
 --gp-compress-duplicates flag uses an exact repeated-location likelihood
-identity. Both GP fits clip their training responses log(price_i) - threshold
+identity. Both GP fits clip their privately transformed training responses
 to [-1, 1]. Predictive NLL scores the original centred responses on the
 validation split. Excursion labels are 1{log(price_i) > threshold}.
 
@@ -43,7 +61,10 @@ import time
 import json
 import math
 import re
-from functools import lru_cache
+from functools import cache, lru_cache
+from dataclasses import asdict, dataclass, replace
+from decimal import Decimal, ROUND_DOWN
+from collections.abc import Callable
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -53,6 +74,7 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from scipy.linalg import cho_factor, cho_solve, solve_triangular, cholesky as scipy_cholesky
 from scipy.special import ndtr
+from scipy.optimize import brentq, minimize_scalar
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 from scipy.stats import binned_statistic_2d
@@ -660,6 +682,410 @@ def gp_fit(X: np.ndarray, y: np.ndarray, ell: float, r: float, jitter: float = 1
     return result
 
 
+def laplace_rdp(alpha: float, shift: float | np.ndarray) -> float | np.ndarray:
+    """Scalar Laplace RDP for shifts measured in units of the noise scale."""
+    order_minus_one = alpha - 1.0
+    twice_order_minus_one = 2.0 * alpha - 1.0
+    weight = order_minus_one / twice_order_minus_one
+    correction = np.log1p(weight * np.expm1(-twice_order_minus_one * shift))
+    return shift + correction / order_minus_one
+
+
+def normalisation_rdp_upper(
+    alpha: float,
+    mean_shifts: np.ndarray,
+    second_moment_shifts: np.ndarray,
+    epsilon_2: float,
+) -> float:
+    """Upper bound the exact joint Laplace maximum over replacement distance."""
+    grid_rdp = laplace_rdp(alpha, mean_shifts) + laplace_rdp(alpha, second_moment_shifts)
+    # For the joint objective F(d), L''(t) >= 0 and
+    # L'(t) <= min(1, alpha*t) give F''(d) >= -8*epsilon_2*min(1, alpha*epsilon_2).
+    # If F'' >= -C, its two endpoint values bound each cell maximum up to C*h^2/8.
+    intervals = len(mean_shifts) - 1
+    padding = epsilon_2 * min(1.0, alpha * epsilon_2) / intervals**2
+    return float(np.max(grid_rdp)) + padding
+
+
+def budget_limit(
+    excess: Callable[[float], float], upper: float = 1.0
+) -> tuple[float, float]:
+    """Bracket the largest budget with nonpositive excess."""
+    feasible, infeasible = 0.0, math.inf
+
+    def check(budget: float) -> float:
+        nonlocal feasible, infeasible
+        residual = excess(budget)
+        if residual <= 0.0:
+            feasible = max(feasible, budget)
+        else:
+            infeasible = min(infeasible, budget)
+        return residual
+
+    at_zero = check(0.0)
+    if at_zero > 0.0:
+        raise ValueError("The other budget already exceeds the privacy cap.")
+    while check(upper) <= 0.0:
+        upper *= 2.0
+        if not math.isfinite(upper):
+            raise ValueError("Could not bracket a finite budget limit.")
+    if at_zero < 0.0:
+        brentq(check, 0.0, infeasible, xtol=1e-12, rtol=1e-10)
+
+    # Keep the feasible side of the bracket, including if the excess is flat.
+    while infeasible - feasible > max(1e-12, 1e-9 * infeasible):
+        check(feasible + (infeasible - feasible) / 2.0)
+    return feasible, infeasible
+
+
+def optimise_budgets(
+    combined_epsilon: Callable[[float, float], float],
+    sampling_epsilon: float,
+    max_increase: float,
+    mean_weight: float,
+    frontier_points: int,
+) -> list[tuple[str, float, float]]:
+    def excess(epsilon_1: float, epsilon_2: float) -> float:
+        return combined_epsilon(epsilon_1, epsilon_2) - sampling_epsilon - max_increase
+
+    mean_limit, _ = budget_limit(lambda epsilon_1: excess(epsilon_1, 0.0))
+    _, second_upper = budget_limit(lambda epsilon_2: excess(0.0, epsilon_2))
+
+    @cache
+    def frontier(fraction: float) -> tuple[float, float]:
+        epsilon_1 = fraction * mean_limit
+        epsilon_2, _ = budget_limit(lambda e: excess(epsilon_1, e), second_upper)
+        return epsilon_1, epsilon_2
+
+    def objective(fraction: float) -> float:
+        if fraction == 0.0:
+            return math.inf
+        epsilon_1, epsilon_2 = frontier(fraction)
+        if min(epsilon_1, epsilon_2) <= 0.0:
+            return math.inf
+        # The sensitivity factors in the two noise scales are fixed.
+        return -mean_weight * math.log(epsilon_1) - (1.0 - mean_weight) * math.log(epsilon_2)
+
+    fractions = np.linspace(0.0, 1.0, 17).tolist()
+    losses = [objective(fraction) for fraction in fractions]
+    best_index = min(range(len(fractions)), key=losses.__getitem__)
+    best_fraction, best_loss = fractions[best_index], losses[best_index]
+    for i in range(1, len(fractions)):
+        left, right = i - 1, min(i + 1, len(fractions) - 1)
+        if math.isfinite(losses[i]) and losses[i] <= min(losses[left], losses[right]):
+            refinement = minimize_scalar(
+                objective,
+                bounds=(fractions[left], fractions[right]),
+                method="bounded",
+                options={"xatol": 1e-8},
+            )
+            if refinement.success and refinement.fun < best_loss:
+                best_fraction, best_loss = float(refinement.x), float(refinement.fun)
+    if not math.isfinite(best_loss):
+        raise ValueError("Could not find positive budgets satisfying the cap.")
+
+    return [
+        ("selected", *frontier(best_fraction)),
+        *(
+            ("frontier", *frontier(i / (frontier_points + 1)))
+            for i in range(1, frontier_points + 1)
+        ),
+    ]
+
+
+def round_budget_down(budget: float) -> float:
+    """Round to nine significant digits while preserving feasibility."""
+    exact = Decimal.from_float(budget)
+    precision = Decimal(1).scaleb(exact.adjusted() - 8)
+    return float(exact.quantize(precision, rounding=ROUND_DOWN))
+
+
+@dataclass(frozen=True)
+class ResponseTransform:
+    """One fitted private affine map, shared by every prediction for this dataset."""
+
+    location: float = 0.0
+    scale: float = 1.0
+    sigma_units: str = "original"
+    private_second_moment: float | None = None
+    private_variance: float | None = None
+
+    def to_gp_units(self, values):
+        return (values - self.location) / self.scale
+
+    def to_response_units(self, values):
+        return self.location + self.scale * values
+
+    def fitting_sigma(self, sigma):
+        return sigma / self.scale if self.sigma_units == "original" else sigma
+
+    def prediction_sigma(self, sigma):
+        return sigma if self.sigma_units == "original" else self.scale * sigma
+
+
+@dataclass(frozen=True)
+class ResponseNormalisation:
+    """Public settings and moment budgets, independent of any realised noisy moments."""
+
+    auxiliary_bound: float
+    epsilon_1: float = 0.1
+    epsilon_2: float | None = 0.1
+    scale_floor: float = 0.001
+    sd_multiplier: float = 2.0
+    scale_max: float = 1.0
+    sigma_units: str = "original"
+    max_increase: float = 0.5
+    mean_weight: float = 0.5
+
+    def __post_init__(self):
+        values = (self.auxiliary_bound, self.scale_floor, self.sd_multiplier, self.scale_max, self.max_increase)
+        if any(not math.isfinite(value) or value <= 0 for value in values):
+            raise ValueError("Normalisation bounds, floors, scale factors and increase cap must be positive and finite.")
+        if any(not math.isfinite(value) or value < 0 for value in (self.epsilon_1, self.epsilon_2) if value is not None):
+            raise ValueError("Moment budgets must be finite and nonnegative.")
+        if self.sigma_units not in ("original", "normalised") or not 0 < self.mean_weight < 1:
+            raise ValueError("Use original or normalised GP scale units and a mean weight in (0, 1).")
+
+    @property
+    def centre_only(self):
+        return self.epsilon_2 is None
+
+    def sampling_sigma(self, sigma):
+        upper = 1.0 if self.centre_only else self.scale_max
+        return sigma / upper if self.sigma_units == "original" else sigma
+
+    def accounting(self, n):
+        if n < 1 or self.epsilon_1 <= 0 or (self.epsilon_2 is not None and self.epsilon_2 <= 0):
+            raise ValueError("Drawing private moments requires positive n and positive moment budgets.")
+        return {
+            "n": int(n), "epsilon_1": self.epsilon_1, "epsilon_2": self.epsilon_2,
+            "mean_laplace_scale": 2 * self.auxiliary_bound / (n * self.epsilon_1),
+            "second_moment_laplace_scale": None if self.centre_only else self.auxiliary_bound**2 / (n * self.epsilon_2),
+        }
+
+
+def add_response_normalisation_arguments(parser, *, calibration=False):
+    parser.add_argument("--normalise", action=argparse.BooleanOptionalAction, default=None,
+                        help="privately center and rescale each training dataset (enabled by default)")
+    parser.add_argument("--centre-only", "--center-only", "--center", action="store_true",
+                        help="privately center each training dataset without rescaling")
+    parser.add_argument("--norm-aux-bound", type=float,
+                        help="public auxiliary clipping bound; default public 2017 95th percentile of absolute centred responses")
+    parser.add_argument("--norm-scale-floor", type=float, help="public SD floor before multiplying by C_s (default 0.001)")
+    parser.add_argument("--norm-scale-factor", "--norm-sd-multiplier", type=float, default=1.0,
+                        help="public C_s in min(C_s*sqrt(max(s_min^2, private variance)), s_max)")
+    parser.add_argument("--norm-scale-max", "--norm-scale-ceiling", type=float,
+                        help="public ceiling on the final denominator (default 1)")
+    parser.add_argument("--gp-scale-units", choices=("original", "normalised"),
+                        help="units of the selected GP covariance scale (default original)")
+    parser.add_argument("--norm-max-increase", "--norm-budget", type=float,
+                        help="maximum increase in approximate-DP epsilon due to private moments (default 0.5)")
+    parser.add_argument("--norm-mean-weight", type=float,
+                        help="weight on log(mean Laplace scale) when optimising both budgets (default 0.5)")
+    parser.add_argument("--norm-epsilon-1", type=float, help="hold the mean's Laplace epsilon fixed during budget optimisation")
+    parser.add_argument("--norm-epsilon-2", type=float, help="hold the second moment's Laplace epsilon fixed during budget optimisation")
+    if calibration:
+        parser.add_argument("--n-for-epsilon", "--privacy-n", type=int,
+                            help="full target release dataset size, e.g. the full 2018 record count; default all calibration transactions")
+
+
+def response_normalisation_from_args(args, *, public_responses=None, saved_settings=None):
+    if args.normalise is False:
+        if args.centre_only:
+            raise ValueError("--centre-only cannot be combined with --no-normalise.")
+        return None
+    saved = saved_settings or {}
+    centre_only = args.centre_only or (args.normalise is None and saved.get("epsilon_2", 0.1) is None)
+    if centre_only and args.norm_epsilon_2 is not None:
+        raise ValueError("--norm-epsilon-2 applies only to normalisation with rescaling.")
+    for value in (args.norm_epsilon_1, args.norm_epsilon_2):
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            raise ValueError("Explicit --norm-epsilon-1 and --norm-epsilon-2 must be positive and finite.")
+    bound = args.norm_aux_bound if args.norm_aux_bound is not None else saved.get("auxiliary_bound")
+    if bound is None:
+        # Only calibration may use its public responses to set this bound.
+        bound = max(0.1, float(np.quantile(np.abs(public_responses), 0.95))) if public_responses is not None else 1.0
+    defaults = dict(scale_floor=0.001, sd_multiplier=2.0, scale_max=1.0,
+                    sigma_units="original", max_increase=0.5, mean_weight=0.5)
+    options = ("scale_floor", "scale_factor", "scale_max", "max_increase", "mean_weight")
+    targets = ("scale_floor", "sd_multiplier", "scale_max", "max_increase", "mean_weight")
+    resolved = {}
+    for option, target in zip(options, targets):
+        value = getattr(args, f"norm_{option}")
+        resolved[target] = value if value is not None else saved.get(target, defaults[target])
+    resolved["sigma_units"] = args.gp_scale_units or saved.get("sigma_units", "original")
+    return ResponseNormalisation(
+        auxiliary_bound=bound,
+        epsilon_1=args.norm_epsilon_1 if args.norm_epsilon_1 is not None else 0.1,
+        epsilon_2=None if centre_only else args.norm_epsilon_2 if args.norm_epsilon_2 is not None else 0.1,
+        **resolved,
+    )
+
+
+def prepare_gp_responses(y_raw, normalisation=None, rng=None):
+    """Draw moments once at the actual fitting n, then clip in fitting units."""
+    transform = ResponseTransform()
+    if normalisation is not None:
+        rng = np.random.default_rng() if rng is None else rng
+        calibration = normalisation.accounting(len(y_raw))
+        auxiliary = np.clip(y_raw, -normalisation.auxiliary_bound, normalisation.auxiliary_bound)
+        mean = float(np.mean(auxiliary) + rng.laplace(scale=calibration["mean_laplace_scale"]))
+        second, variance, scale = None, None, 1.0
+        if not normalisation.centre_only:
+            second = float(np.mean(auxiliary**2) + rng.laplace(scale=calibration["second_moment_laplace_scale"]))
+            variance = second - mean**2
+            scale = min(normalisation.sd_multiplier * math.sqrt(max(normalisation.scale_floor**2, variance)),
+                        normalisation.scale_max)
+        transform = ResponseTransform(mean, scale, normalisation.sigma_units, second, variance)
+    return np.clip(transform.to_gp_units(y_raw), -TRAIN_RESPONSE_BOUND, TRAIN_RESPONSE_BOUND), transform
+
+
+def print_response_normalisation(label, normalisation, transform, n):
+    if normalisation is None:
+        return
+    settings = normalisation.accounting(n)
+    print(f"{label} private {'centering' if normalisation.centre_only else 'normalisation'}: "
+          f"n_moments={n:,}, M_aux={normalisation.auxiliary_bound:.6g}, "
+          f"m1_private={transform.location:.6g}, denominator={transform.scale:.6g}")
+    if transform.private_second_moment is not None:
+        print(f"  m2_private={transform.private_second_moment:.6g}, "
+              f"private variance before floor={transform.private_variance:.6g}")
+    print(f"  Laplace scale m1={settings['mean_laplace_scale']:.9g}" +
+          ("" if normalisation.centre_only else f", m2={settings['second_moment_laplace_scale']:.9g}"), flush=True)
+
+
+def joint_privacy_details(*, n, ell, r, sigma, M_Y, L, delta, alpha_grid_size,
+                          normalisation=None, kernel="exp"):
+    sampling_sigma = sigma if normalisation is None else normalisation.sampling_sigma(sigma)
+    details = dict(_sampling_dp_epsilon_details_for_params(
+        n=n, ell=ell, r=r, sigma=sampling_sigma, M_Y=M_Y, L=L, delta=delta,
+        alpha_grid_size=alpha_grid_size, kernel=kernel,
+    ))
+    baseline = details["Epsilon"]
+    details.update(SamplingOnlyEpsilon=baseline, EpsilonIncrease=0.0,
+                   SamplingSigmaLowerBound=sampling_sigma, NominalSigma=sigma,
+                   SigmaUnits="original" if normalisation is None else normalisation.sigma_units,
+                   NormalisationScaleUpperBound=1.0 if normalisation is None or normalisation.centre_only else normalisation.scale_max)
+    if normalisation is None or (normalisation.epsilon_1 == 0 and normalisation.epsilon_2 in (None, 0)):
+        return details
+    tau = details["Tau"]
+    if not math.isfinite(baseline) or not math.isfinite(tau) or tau <= 0:
+        raise ValueError("The GP parameters need a finite sampling epsilon and positive finite Tau.")
+    distances = np.linspace(0.0, 1.0, 4097)
+    mean_shifts = normalisation.epsilon_1 * distances
+    second_shifts = None if normalisation.centre_only else 4 * normalisation.epsilon_2 * distances * (1 - distances)
+
+    def terms(beta):
+        alpha = 1 + beta / tau
+        path_rdp = dp_utils.rdp_bound_tight(alpha=alpha, v=details["Vn"], r=r,
+                                          sigma=sampling_sigma, sensitivity=details["DeltaN"], eta=DP_ETA,
+                                          tau=tau, n=n, kappa=details["Kappa"], model=DP_MODEL, M_Y=M_Y)
+        norm_rdp = (float(laplace_rdp(alpha, normalisation.epsilon_1)) if normalisation.centre_only
+                    else normalisation_rdp_upper(alpha, mean_shifts, second_shifts, normalisation.epsilon_2))
+        return alpha, path_rdp, norm_rdp
+
+    def objective(beta):
+        alpha, path_rdp, norm_rdp = terms(beta)
+        return dp_utils.improved_rdp_to_dp(alpha=alpha, rdp_epsilon=L * path_rdp + norm_rdp, L=1, delta=delta)
+
+    total, beta = dp_utils._minimize_over_beta(objective, beta_safety=1e-8, grid_size=alpha_grid_size, xatol=1e-9)
+    at_sampling_beta = objective(details["OptimalBeta"])
+    if at_sampling_beta < total:
+        total, beta = at_sampling_beta, details["OptimalBeta"]
+    alpha, path_rdp, norm_rdp = terms(beta)
+    total = max(baseline, total)
+    details.update(SamplingOnlyOptimalAlpha=details["OptimalAlpha"], Epsilon=total,
+                   EpsilonIncrease=total - baseline, OptimalAlpha=alpha, OptimalBeta=beta,
+                   RDPAtOptimalAlpha=path_rdp, NormalisationRDPAtOptimalAlpha=norm_rdp,
+                   ComposedRDPAtOptimalAlpha=L * path_rdp + norm_rdp,
+                   NormalisationComposedOnce=True,
+                   MomentBudgets={"epsilon_1": normalisation.epsilon_1, "epsilon_2": normalisation.epsilon_2})
+    return details
+
+
+def optimise_response_normalisation(normalisation, *, n, ell, r, sigma, M_Y, L, delta,
+                                    alpha_grid_size, kernel, epsilon_1=None, epsilon_2=None,
+                                    epsilon0=None):
+    """Optimise both Laplace scales under a cap on the composed DP increase."""
+    if normalisation is None:
+        return None, None
+    sampling_args = dict(n=n, ell=ell, r=r, sigma=sigma, M_Y=M_Y, L=L, delta=delta,
+                         alpha_grid_size=alpha_grid_size, kernel=kernel)
+    zero = replace(normalisation, epsilon_1=0.0, epsilon_2=None if normalisation.centre_only else 0.0)
+    baseline = joint_privacy_details(**sampling_args, normalisation=zero)["Epsilon"]
+
+    @cache
+    def combined(first, second):
+        if first == second == 0:
+            return baseline
+        trial = replace(normalisation, epsilon_1=first, epsilon_2=None if normalisation.centre_only else second)
+        return joint_privacy_details(**sampling_args, normalisation=trial)["Epsilon"]
+
+    cap = normalisation.max_increase
+    if epsilon0 is not None:
+        if not math.isfinite(epsilon0) or epsilon0 <= 0:
+            raise ValueError("The total epsilon threshold must be positive and finite.")
+        headroom = math.nextafter(epsilon0, -math.inf) - baseline
+        if headroom <= 0:
+            raise ValueError("The loaded GP's sampling bound already reaches the total privacy threshold. Recalibrate its hyperparameters.")
+        cap = min(cap, headroom)
+    first_fixed, second_fixed = epsilon_1 is not None, epsilon_2 is not None
+    if normalisation.centre_only:
+        if epsilon_1 is None:
+            epsilon_1, _ = budget_limit(lambda first: combined(first, 0.0) - baseline - cap)
+        epsilon_2 = None
+    elif epsilon_1 is None and epsilon_2 is None:
+        _, epsilon_1, epsilon_2 = optimise_budgets(combined, baseline, cap, normalisation.mean_weight, 0)[0]
+    elif epsilon_1 is None:
+        epsilon_1, _ = budget_limit(lambda first: combined(first, epsilon_2) - baseline - cap)
+    elif epsilon_2 is None:
+        epsilon_2, _ = budget_limit(lambda second: combined(epsilon_1, second) - baseline - cap)
+    if not first_fixed:
+        epsilon_1 = round_budget_down(epsilon_1)
+    if epsilon_2 is not None and not second_fixed:
+        epsilon_2 = round_budget_down(epsilon_2)
+    resolved = replace(normalisation, epsilon_1=epsilon_1, epsilon_2=epsilon_2)
+    details = joint_privacy_details(**sampling_args, normalisation=resolved)
+    if details["EpsilonIncrease"] > cap or epsilon_1 <= 0 or (epsilon_2 is not None and epsilon_2 <= 0):
+        raise ValueError("The requested moment budgets exceed --norm-max-increase or leave no positive budgets.")
+    if epsilon0 is not None and details["Epsilon"] >= epsilon0:
+        raise ValueError("The moment budgets would exceed the total epsilon threshold.")
+    details["NormalisationIncreaseCapUsed"] = cap
+    details["TotalEpsilonThreshold"] = epsilon0
+    print(f"Optimised moment budgets at full accounting n={n:,}: "
+          f"epsilon_1={epsilon_1:.9g}" + ("" if epsilon_2 is None else f", epsilon_2={epsilon_2:.9g}") +
+          f"; sampling epsilon={baseline:.9g}, combined={details['Epsilon']:.9g}, increase={details['EpsilonIncrease']:.9g}",
+          flush=True)
+    return resolved, details
+
+
+def calibrate_normalisation_for_search(args, normalisation, candidates, *, n, delta):
+    """Choose public moment budgets once, then hold the transform fixed in the search."""
+    if normalisation is None:
+        return None, None
+    reference = None
+    zero = replace(normalisation, epsilon_1=0.0, epsilon_2=None if normalisation.centre_only else 0.0)
+    for ell, r, sigma in candidates:
+        details = joint_privacy_details(n=n, ell=ell, r=r, sigma=sigma, M_Y=TRAIN_RESPONSE_BOUND,
+                                        L=args.L, delta=delta, alpha_grid_size=args.alpha_grid_size,
+                                        kernel=args.gp_kernel, normalisation=zero)
+        if math.isfinite(details["Epsilon"]) and details["Epsilon"] + normalisation.max_increase < args.epsilon0:
+            # Prefer a public reference close to the constrained budget boundary.
+            if reference is None or details["Epsilon"] > reference[0]:
+                reference = (details["Epsilon"], ell, r, sigma)
+    if reference is None:
+        raise ValueError("No private coarse reference leaves room for normalisation. Expand --private-r-grid or --private-sigma-grid.")
+    _, ell, r, sigma = reference
+    print(f"Public reference for moment-budget optimisation: ell={ell:g}, r={r:g}, sigma={sigma:g}", flush=True)
+    resolved, details = optimise_response_normalisation(
+        normalisation, n=n, ell=ell, r=r, sigma=sigma, M_Y=TRAIN_RESPONSE_BOUND,
+        L=args.L, delta=delta, alpha_grid_size=args.alpha_grid_size, kernel=args.gp_kernel,
+        epsilon_1=args.norm_epsilon_1, epsilon_2=args.norm_epsilon_2,
+    )
+    return resolved, {"ell": ell, "r": r, "sigma": sigma, "details": details}
+
+
+
 def gp_predict_moments(X_train, y_train, X_test, ell, r, chunk_size=256):
     return gp_fit(X_train, y_train, ell, r).moments(X_test, chunk_size)
 
@@ -667,18 +1093,27 @@ def gp_predict_moments(X_train, y_train, X_test, ell, r, chunk_size=256):
 def gp_predict_prob(
     X_train: np.ndarray, y_train: np.ndarray, X_test: np.ndarray,
     ell: float, r: float, sigma: float, chunk_size: int = 256,
+    *, response_transform: ResponseTransform | None = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Batched exact-posterior excursion probabilities, means and variances."""
+    """Original-response excursion probabilities and means; unit-kernel variance."""
+    transform = response_transform or ResponseTransform()
     mean, variance = gp_predict_moments(X_train, y_train, X_test, ell, r, chunk_size)
-    return ndtr(mean / (sigma * np.sqrt(variance))), mean, variance
+    mean = transform.to_response_units(mean)
+    raw_sigma = transform.prediction_sigma(sigma)
+    return ndtr(mean / (raw_sigma * np.sqrt(variance))), mean, variance
 
 
 def gp_sample_paths(
     X_train: np.ndarray, y_train: np.ndarray, X_test: np.ndarray,
     ell: float, r: float, sigma: float, n_samples: int, seed: int, jitter: float = 1e-8,
+    *, response_transform: ResponseTransform | None = None,
 ) -> np.ndarray:
-    """Joint posterior draws; reuse both the training fit and grid-path factor."""
-    return gp_fit(X_train, y_train, ell, r, jitter).sample_paths(X_test, sigma, n_samples, seed, jitter)
+    """Draw in fitting units and restore the entire path before thresholding."""
+    transform = response_transform or ResponseTransform()
+    draws = gp_fit(X_train, y_train, ell, r, jitter).sample_paths(
+        X_test, transform.fitting_sigma(sigma), n_samples, seed, jitter,
+    )
+    return transform.to_response_units(draws)
 
 
 
@@ -752,7 +1187,14 @@ def _generic_sensitivity_components_cached(
     )
 
 
-def dp_epsilon_for_params(
+def dp_epsilon_for_params(n, ell, r, sigma, M_Y, L, delta, alpha_grid_size,
+                          *, normalisation=None):
+    return dp_epsilon_details_for_params(n, ell, r, sigma, M_Y, L, delta,
+                                         alpha_grid_size, normalisation=normalisation)["Epsilon"]
+
+
+@lru_cache(maxsize=None)
+def _sampling_dp_epsilon_details_for_params(
     n: int,
     ell: float,
     r: float,
@@ -761,46 +1203,10 @@ def dp_epsilon_for_params(
     L: int,
     delta: float,
     alpha_grid_size: int,
-) -> float:
-    """
-    Return epsilon with the unit-diagonal bound for bounded responses.
-
-    The kernel lower bound is computed on the normalised domain [0,1]^2.
-    """
-    kappa = kernel_unit_square_kappa(ell, _GP_CONFIG["kernel"])
-    _, _, _, sensitivity = _generic_sensitivity_components_cached(
-        int(n), float(r), kappa, float(M_Y)
-    )
-    return float(
-        dp_utils.epsilon_for_delta(
-            n=int(n),
-            r=float(r),
-            kappa=kappa,
-            sigma=float(sigma),
-            M_Y=float(M_Y),
-            L=int(L),
-            delta=float(delta),
-            model=DP_MODEL,
-            eta=DP_ETA,
-            sensitivity_override=sensitivity,
-            grid_size=int(alpha_grid_size),
-            return_details=False,
-        )
-    )
-
-
-def dp_epsilon_details_for_params(
-    n: int,
-    ell: float,
-    r: float,
-    sigma: float,
-    M_Y: float,
-    L: int,
-    delta: float,
-    alpha_grid_size: int,
+    *, kernel: str | None = None,
 ) -> dict:
     """Return epsilon and details for the unit-diagonal bounded-response bound."""
-    kernel = _GP_CONFIG["kernel"]
+    kernel = _GP_CONFIG["kernel"] if kernel is None else kernel
     kappa = kernel_unit_square_kappa(ell, kernel)
     coupled, operator, spectral, sensitivity = _generic_sensitivity_components_cached(
         int(n), float(r), kappa, float(M_Y)
@@ -840,6 +1246,13 @@ def dp_epsilon_details_for_params(
     return details
 
 
+def dp_epsilon_details_for_params(n, ell, r, sigma, M_Y, L, delta, alpha_grid_size,
+                                  *, normalisation=None):
+    return joint_privacy_details(n=n, ell=ell, r=r, sigma=sigma, M_Y=M_Y, L=L,
+                                 delta=delta, alpha_grid_size=alpha_grid_size,
+                                 normalisation=normalisation, kernel=_GP_CONFIG["kernel"])
+
+
 def make_candidate_grid(ell_grid, r_grid, sigma_grid) -> list[tuple[float, float, float]]:
     return [
         (float(ell), float(r), float(sigma))
@@ -876,12 +1289,14 @@ def make_refined_candidates_from_rows(
 
 
 def rank_nll_candidates(
-    results: pd.DataFrame, epsilon0: Optional[float] = None,
+    results: pd.DataFrame, epsilon0: Optional[float] = None, max_norm_increase: Optional[float] = None,
 ) -> pd.DataFrame:
     """Order the three-decimal NLL groups, then apply the branch's epsilon rule."""
     valid = results.loc[np.isfinite(results["val_nll"])]
     if epsilon0 is not None:
         valid = valid.loc[np.isfinite(valid["epsilon"]) & (valid["epsilon"] < epsilon0)]
+        if max_norm_increase is not None:
+            valid = valid.loc[valid["epsilon_normalisation_increase"] <= max_norm_increase]
     return valid.sort_values(
         ["val_nll_rounded", "epsilon", "val_nll", "ell", "r", "sigma"],
         ascending=[True, epsilon0 is None, True, True, True, True],
@@ -910,6 +1325,8 @@ def evaluate_candidates_nll_on_split(
     alpha_grid_size: int,
     epsilon0: Optional[float] = None,
     label: str = "coarse",
+    response_transform: ResponseTransform | None = None,
+    normalisation: ResponseNormalisation | None = None,
 ) -> pd.DataFrame:
     """Fit clipped training responses and score original validation responses."""
     grouped: dict[tuple[float, float], list[float]] = {}
@@ -920,16 +1337,19 @@ def evaluate_candidates_nll_on_split(
         f"[{label}] {len(grouped)} (ell, r) groups, "
         f"{sum(map(len, grouped.values()))} distinct candidates.", flush=True,
     )
+    transform = response_transform or ResponseTransform()
     rows = []
     for counter, ((ell, r), sigmas) in enumerate(grouped.items(), start=1):
         eligible = []
         for sigma in sigmas:
-            epsilon = dp_epsilon_for_params(
+            privacy = dp_epsilon_details_for_params(
                 n=n_for_epsilon, ell=ell, r=r, sigma=sigma, M_Y=M_Y, L=L,
-                delta=delta, alpha_grid_size=alpha_grid_size,
+                delta=delta, alpha_grid_size=alpha_grid_size, normalisation=normalisation,
             )
-            if epsilon0 is None or (math.isfinite(epsilon) and epsilon < epsilon0):
-                eligible.append((sigma, epsilon))
+            epsilon = privacy["Epsilon"]
+            within_increase = normalisation is None or privacy["EpsilonIncrease"] <= normalisation.max_increase
+            if epsilon0 is None or (math.isfinite(epsilon) and epsilon < epsilon0 and within_increase):
+                eligible.append((sigma, epsilon, privacy["SamplingOnlyEpsilon"], privacy["EpsilonIncrease"]))
 
         progress = f"[{label} {counter}/{len(grouped)}] ell={ell:.4g}, r={r:.4g}"
         print(f"{progress}: scoring {len(eligible)}/{len(sigmas)} sigma values.", flush=True)
@@ -950,11 +1370,12 @@ def evaluate_candidates_nll_on_split(
             print(f"{progress}: GP fit failed: {exc}", flush=True)
             continue
 
-        scales = np.array([sigma for sigma, _ in eligible])
-        nlls = mean_predictive_nll(y_val_raw, mu_va, var_va, r, scales)
+        mu_va = transform.to_response_units(mu_va)
+        scales = np.array([row[0] for row in eligible])
+        nlls = mean_predictive_nll(y_val_raw, mu_va, var_va, r, transform.prediction_sigma(scales))
         iou_at_half = iou_score(labels_val, mu_va >= 0.0)
         scored_nlls = []
-        for (sigma, epsilon), nll in zip(eligible, nlls):
+        for (sigma, epsilon, sampling_epsilon, increase), nll in zip(eligible, nlls):
             if np.isfinite(nll):
                 val_nll = float(nll)
                 rows.append({
@@ -962,6 +1383,8 @@ def evaluate_candidates_nll_on_split(
                     "r": r,
                     "sigma": sigma,
                     "epsilon": epsilon,
+                    "epsilon_sampling_only": sampling_epsilon,
+                    "epsilon_normalisation_increase": increase,
                     "val_nll": val_nll,
                     "val_nll_rounded": float(f"{val_nll:.{NLL_TIE_DECIMALS}f}"),
                     "val_iou_at_0p5": iou_at_half,
@@ -972,7 +1395,8 @@ def evaluate_candidates_nll_on_split(
             print(f"{progress}: group minimum validation NLL={min(scored_nlls):.6f}.", flush=True)
 
     return pd.DataFrame(rows, columns=[
-        "ell", "r", "sigma", "epsilon", "val_nll", "val_nll_rounded", "val_iou_at_0p5", "stage",
+        "ell", "r", "sigma", "epsilon", "epsilon_sampling_only", "epsilon_normalisation_increase",
+        "val_nll", "val_nll_rounded", "val_iou_at_0p5", "stage",
     ])
 
 
@@ -998,11 +1422,13 @@ def choose_C_by_validation_iou(
     sigma: float,
     C_grid: np.ndarray,
     chunk_size: int = 256,
+    response_transform: ResponseTransform | None = None,
 ) -> Tuple[float, float, pd.DataFrame]:
     p_va, mu_va, var_va = gp_predict_prob(
-        X_train, y_train, X_val, ell, r, sigma, chunk_size=chunk_size,
+        X_train, y_train, X_val, ell, r, sigma, chunk_size=chunk_size, response_transform=response_transform,
     )
-    val_nll = float(mean_predictive_nll(y_val_raw, mu_va, var_va, r, sigma))
+    transform = response_transform or ResponseTransform()
+    val_nll = float(mean_predictive_nll(y_val_raw, mu_va, var_va, r, transform.prediction_sigma(sigma)))
     rows = []
     for C in C_grid:
         pred = p_va >= C
@@ -1243,13 +1669,13 @@ def main() -> None:
         help="Comma-separated posterior-scale grid used in p_D(x).",
     )
     parser.add_argument("--epsilon0", type=float, default=10.0, help="Private search constraint: keep only triples with epsilon < epsilon0.")
-    parser.add_argument("--delta", type=float, default=None, help="DP delta. If omitted, uses n_transactions**(-1.1), as in the synthetic script.")
+    parser.add_argument("--delta", type=float, default=None, help="DP delta. Default n_for_epsilon**(-1.1) for the complete target release dataset, never the training split.")
     parser.add_argument(
         "--response-scale",
         type=float,
         choices=(TRAIN_RESPONSE_BOUND,),
         default=TRAIN_RESPONSE_BOUND,
-        help="Training-response clipping amplitude in centred log-price units.",
+        help="Training-response clipping amplitude in GP fitting units.",
     )
     parser.add_argument(
         "--M-Y",
@@ -1283,11 +1709,11 @@ def main() -> None:
         help="Comma-separated private coarse posterior-scale grid.",
     )
     parser.add_argument("--private-top-k", type=int, default=3, help="Maximum refinement anchors in the best rounded-NLL group below the epsilon budget.")
-    parser.add_argument("--out-private-gridsearch", default="london_transactions_gp_private_gridsearch.csv")
-    parser.add_argument("--out-private-coarse-gridsearch", default="london_transactions_gp_private_coarse_gridsearch.csv")
-    parser.add_argument("--out-private-C-search", default="london_transactions_gp_private_C_search.csv")
-    parser.add_argument("--out-private-boundary", default="london_transactions_gp_private_boundary.csv")
-    parser.add_argument("--out-private-figure", default="london_transactions_gp_private_excursion.png")
+    parser.add_argument("--out-private-gridsearch", default="london_transactions_gp_private_gridsearch_norm.csv")
+    parser.add_argument("--out-private-coarse-gridsearch", default="london_transactions_gp_private_coarse_gridsearch_norm.csv")
+    parser.add_argument("--out-private-C-search", default="london_transactions_gp_private_C_search_norm.csv")
+    parser.add_argument("--out-private-boundary", default="london_transactions_gp_private_boundary_norm.csv")
+    parser.add_argument("--out-private-figure", default="london_transactions_gp_private_excursion_norm.png")
     parser.add_argument("--C-grid-size", type=int, default=181, help="Number of C values in [0.05,0.95] for IoU validation.")
     parser.add_argument("--pred-grid-size", type=int, default=160, help="Resolution of prediction grid for the released boundary.")
     parser.add_argument("--path-grid-size", type=int, default=60, help="Resolution of the grid used for posterior path sampling and path-boundary contours.")
@@ -1316,17 +1742,18 @@ def main() -> None:
         help="Disable masking of posterior fields/path contours outside observed transaction support.",
     )
     parser.add_argument("--chunk-size", type=int, default=256, help="Prediction and validation batch size; all training records are still used.")
-    parser.add_argument("--out-figure", default="london_transactions_gp_minimal_comparison.png")
-    parser.add_argument("--out-boundary", default="london_transactions_gp_boundary.csv")
-    parser.add_argument("--out-transactions", "--out-hexagons", dest="out_transactions", default="london_transactions_gp_transactions.csv")
-    parser.add_argument("--out-gridsearch", default="london_transactions_gp_gridsearch.csv")
-    parser.add_argument("--out-C-search", default="london_transactions_gp_C_search.csv")
-    parser.add_argument("--out-summary", default="london_transactions_gp_summary.json")
+    parser.add_argument("--out-figure", default="london_transactions_gp_minimal_comparison_norm.png")
+    parser.add_argument("--out-boundary", default="london_transactions_gp_boundary_norm.csv")
+    parser.add_argument("--out-transactions", "--out-hexagons", dest="out_transactions", default="london_transactions_gp_transactions_norm.csv")
+    parser.add_argument("--out-gridsearch", default="london_transactions_gp_gridsearch_norm.csv")
+    parser.add_argument("--out-C-search", default="london_transactions_gp_C_search_norm.csv")
+    parser.add_argument("--out-summary", default="london_transactions_gp_summary_norm.json")
     parser.add_argument("--no-show", action="store_true", help="Use a non-interactive backend and do not display the figure.")
     parser.add_argument(
         "--skip-calibration-plots", action="store_true",
         help="Save calibrated settings/CSVs without expensive full-data 2017 refits and figures. The 2018 script still fits every transaction.",
     )
+    add_response_normalisation_arguments(parser, calibration=True)
     add_gp_computation_arguments(parser)
     args = parser.parse_args()
     configure_gp_computation(args)
@@ -1383,7 +1810,23 @@ def main() -> None:
     B = args.response_scale
     M_Y_DP = TRAIN_RESPONSE_BOUND
     y_train_raw = y_raw[train_idx]
-    y_train = np.clip(y_train_raw, -B, B)
+    n_for_epsilon = n_transactions if args.n_for_epsilon is None else args.n_for_epsilon
+    if n_for_epsilon < 2:
+        raise ValueError("--n-for-epsilon must be the full target release count, at least 2.")
+    delta = args.delta if args.delta is not None else n_for_epsilon ** (-1.1)
+    if not math.isfinite(delta) or not 0 < delta < 1:
+        raise ValueError("--delta must lie in (0, 1).")
+    private_ell_grid = parse_grid(args.private_ell_grid)
+    private_r_grid = parse_grid(args.private_r_grid)
+    private_sigma_grid = parse_grid(args.private_sigma_grid)
+    normalisation = response_normalisation_from_args(args, public_responses=y_train_raw)
+    normalisation, normalisation_budget_reference = calibrate_normalisation_for_search(
+        args, normalisation, make_candidate_grid(private_ell_grid, private_r_grid, private_sigma_grid),
+        n=n_for_epsilon, delta=delta,
+    )
+    norm_rng = np.random.default_rng(np.random.SeedSequence(args.seed, spawn_key=(8,)))
+    y_train, response_transform = prepare_gp_responses(y_train_raw, normalisation, norm_rng)
+    print_response_normalisation("Calibration training", normalisation, response_transform, len(train_idx))
     split = dict(
         X_train=X[train_idx],
         y_train=y_train,
@@ -1391,13 +1834,14 @@ def main() -> None:
         y_val_raw=y_raw[val_idx],
         labels_val=labels[val_idx],
         chunk_size=args.chunk_size,
+        response_transform=response_transform,
     )
     max_abs_raw = float(np.max(np.abs(y_raw)))
     max_abs_used = float(np.max(np.abs(y_train)))
-    clipped_fraction = float(np.mean(np.abs(y_train_raw) > B))
+    clipped_fraction = float(np.mean(np.abs(response_transform.to_gp_units(y_train_raw)) > B))
     print(
         f"Validation split: {len(train_idx):,} training transactions, "
-        f"{len(val_idx):,} validation transactions. Training clipped at ±{B:g}, "
+        f"{len(val_idx):,} validation transactions. Training clipped at ±{B:g} in fitting units, "
         f"clipped fraction {clipped_fraction:.3f}. Validation uses raw centred responses.",
         flush=True,
     )
@@ -1418,17 +1862,17 @@ def main() -> None:
     print(f"Saved transaction dataset to {args.out_transactions}")
 
     # Use the same accountant settings for both epsilon tie rules.
-    delta = args.delta if args.delta is not None else n_transactions ** (-1.1)
+    # delta and the full release accounting count were resolved before normalisation.
     if not (0.0 < delta < 1.0):
         raise ValueError("--delta must satisfy 0 < delta < 1.")
-    print("DP accounting parameters:")
+    print("Combined sampling + normalisation DP accounting for the full target dataset:")
     print(f"  accountant = {dp_utils.ACCOUNTANT_VERSION}")
     print(f"  model = {DP_MODEL} (unit-diagonal mean refinement)")
     print(f"  domain = [0,1]^2, kappa(ell) = {DP_KAPPA_FORMULAS[args.gp_kernel]}")
-    print(f"  eta = {DP_ETA:g}, n = {n_transactions:,}, M_Y = {M_Y_DP:g}, L = {args.L}")
+    print(f"  eta = {DP_ETA:g}, n = {n_for_epsilon:,} (full release), M_Y = {M_Y_DP:g}, L = {args.L}")
     print(f"  delta = {delta:.6g}, epsilon0 = {args.epsilon0:.6g}", flush=True)
     accounting = dict(
-        n_for_epsilon=n_transactions, M_Y=M_Y_DP, L=args.L, delta=delta,
+        n_for_epsilon=n_for_epsilon, M_Y=M_Y_DP, L=args.L, delta=delta, normalisation=normalisation,
         alpha_grid_size=args.alpha_grid_size,
     )
 
@@ -1440,7 +1884,7 @@ def main() -> None:
     coarse = evaluate_candidates_nll_on_split(
         candidates=sorted(coarse_candidates), label="coarse", **split, **accounting,
     )
-    private_coarse_results = rank_nll_candidates(coarse, args.epsilon0)
+    private_coarse_results = rank_nll_candidates(coarse, args.epsilon0, None if normalisation is None else normalisation.max_increase)
     if private_coarse_results.empty:
         raise RuntimeError(
             f"No coarse candidate with finite NLL and epsilon<{args.epsilon0:g}. "
@@ -1459,7 +1903,7 @@ def main() -> None:
 
     searched = pd.concat([coarse, refined], ignore_index=True) if not refined.empty else coarse
     grid_results = rank_nll_candidates(searched)
-    private_results = rank_nll_candidates(searched, args.epsilon0)
+    private_results = rank_nll_candidates(searched, args.epsilon0, None if normalisation is None else normalisation.max_increase)
     public_shortlist = best_nll_group(grid_results, 3)
     private_shortlist = best_nll_group(private_results, 3)
     best = public_shortlist.iloc[0].to_dict()
@@ -1481,9 +1925,12 @@ def main() -> None:
     print(f"Saved privacy-feasible coarse and refined candidates to {args.out_private_gridsearch}")
 
     private_dp_details = dp_epsilon_details_for_params(
-        n=n_transactions, ell=private_best["ell"], r=private_best["r"], sigma=private_best["sigma"],
-        M_Y=M_Y_DP, L=args.L, delta=delta, alpha_grid_size=args.alpha_grid_size,
+        n=n_for_epsilon, ell=private_best["ell"], r=private_best["r"], sigma=private_best["sigma"],
+        M_Y=M_Y_DP, L=args.L, delta=delta, alpha_grid_size=args.alpha_grid_size, normalisation=normalisation,
     )
+    print(f"Selected sampling-only epsilon={private_dp_details['SamplingOnlyEpsilon']:.9g}, "
+          f"combined epsilon={private_dp_details['Epsilon']:.9g}, "
+          f"normalisation increase={private_dp_details['EpsilonIncrease']:.9g}")
     print(
         f"Private sensitivity = {private_dp_details['DeltaN']:.6g} "
         f"({private_dp_details['SensitivitySource']}), "
@@ -1519,7 +1966,8 @@ def main() -> None:
             )
         print("Skipping calibration figures and full-data 2017 refits; saving transaction-calibrated settings.", flush=True)
     else:
-        y_refit = np.clip(y_raw, -B, B)
+        y_refit, refit_transform = prepare_gp_responses(y_raw, normalisation, norm_rng)
+        print_response_normalisation("Full calibration refit", normalisation, refit_transform, n_transactions)
         XX, YY, Xgrid_orig = make_prediction_grid(X_orig, args.pred_grid_size, args.pred_margin_frac, bounds=bounds)
         Xgrid, _ = normalise_xy(Xgrid_orig, bounds=bounds)
 
@@ -1530,7 +1978,7 @@ def main() -> None:
             ell=best["ell"],
             r=best["r"],
             sigma=best["sigma"],
-            chunk_size=args.chunk_size,
+            chunk_size=args.chunk_size, response_transform=refit_transform,
         )
         P = p_grid.reshape(XX.shape)
 
@@ -1541,7 +1989,7 @@ def main() -> None:
             ell=private_best["ell"],
             r=private_best["r"],
             sigma=private_best["sigma"],
-            chunk_size=args.chunk_size,
+            chunk_size=args.chunk_size, response_transform=refit_transform,
         )
         P_private = p_private_grid.reshape(XX.shape)
 
@@ -1576,7 +2024,7 @@ def main() -> None:
             r=private_best["r"],
             sigma=private_best["sigma"],
             n_samples=args.n_sample_paths,
-            seed=args.path_seed,
+            seed=args.path_seed, response_transform=refit_transform,
         ).reshape(XX_path.shape + (args.n_sample_paths,))
 
         path_support_mask = np.ones(Xpath_orig.shape[0], dtype=bool)
@@ -1634,7 +2082,7 @@ def main() -> None:
         "data_mode": "transactions",
         "selection_objective": SELECTION_OBJECTIVE,
         "predictive_nll_target": "unclipped_centered_log_price",
-        "predictive_variance": "sigma^2 * (k_D(x,x) + r^2)",
+        "predictive_variance": "prediction_sigma(sigma)^2 * (k_D(x,x) + r^2), in original response units",
         "nll_tie_decimals": NLL_TIE_DECIMALS,
         "selection_protocol": (
             "Rank rounded validation NLL first. Within a tie, prefer lower epsilon "
@@ -1643,7 +2091,7 @@ def main() -> None:
         ),
         "gp_computation": gp_computation_metadata(),
         "calibration_plots_skipped": bool(args.skip_calibration_plots),
-        "privacy_record_unit": "one_transaction_location_and_clipped_response",
+        "privacy_record_unit": "one_original_transaction_location_and_response",
         "training_aggregation": "none",
         "n_training_records": int(len(transactions)),
         "heatmap_statistic": "median_original_transaction_log_price_display_only",
@@ -1667,8 +2115,14 @@ def main() -> None:
         "response_bound_M_Y": float(M_Y_DP),
         "max_abs_raw_response": max_abs_raw,
         "max_abs_used_response": max_abs_used,
-        "response_transform": "clip(log_price - threshold, -1, 1)",
-        "public_response_transform": "clip(log_price - threshold, -1, 1)",
+        "response_transform": "clip((log_price - threshold - a_private)/s_private, -1, 1)",
+        "response_normalisation": None if normalisation is None else asdict(normalisation),
+        "response_normalisation_budget_reference": normalisation_budget_reference,
+        "calibration_response_transform": asdict(response_transform),
+        "calibration_training_normalisation": None if normalisation is None else normalisation.accounting(len(train_idx)),
+        "full_calibration_response_transform": None if args.skip_calibration_plots else asdict(refit_transform),
+        "prediction_units": "original_centered_log_price",
+        "public_response_transform": "clip((log_price - threshold - a_private)/s_private, -1, 1)",
         "response_clipped": True,
         "clipped_fraction": clipped_fraction,
         "validation_fraction": args.val_frac,
@@ -1698,8 +2152,11 @@ def main() -> None:
             "M_Y": float(M_Y_DP),
             "L": int(args.L),
             "optimizer_grid_size": int(args.alpha_grid_size),
-            "epsilon_function": "dp_utils.epsilon_for_delta",
-            "n_for_epsilon": int(len(transactions)),
+            "epsilon_function": "joint_privacy_details (sampling plus one private moment release)",
+            "normalisation_included_in_search": normalisation is not None,
+            "max_normalisation_increase": None if normalisation is None else normalisation.max_increase,
+            "n_source": "full_calibration_dataset" if args.n_for_epsilon is None else "explicit_full_target_dataset",
+            "n_for_epsilon": int(n_for_epsilon),
             "selected_private_details": private_dp_details,
         },
         "public_best_hyperparameters_by_nll": best,

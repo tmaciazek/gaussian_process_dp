@@ -6,6 +6,7 @@ Only the tightened bounds are implemented:
 * the signed rank-two covariance term with the sharp relative covariance scale;
 * the improved RDP-to-DP conversion;
 * the minimum of the coupled, operator, and spectral generic sensitivity bounds;
+* the scalar sensitivity refinement for bounded responses and unit-diagonal kernels;
 * the sharp common-core covariance comparison for unit-diagonal kernels; and
 * the weighted-residual mean bounds for bounded responses, fixed noiseless
   RKHS responses, and the one-dimensional exponential kernel.
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import heapq
 import math
+from functools import lru_cache
 from typing import Callable
 
 import numpy as np
@@ -165,8 +167,13 @@ def generic_sensitivity_components(
     kappa: float,
     M_Y: float = 1.0,
     tolerance: float = 1e-10,
+    *,
+    unit_diagonal: bool = False,
 ) -> dict[str, float]:
-    """Return three worst-case sensitivity bounds and their minimum for k(x,x) <= 1."""
+    """Return sensitivity bounds for k(x,x) <= 1 and their minimum.
+
+    Set unit_diagonal=True when k(x,x)=1 to include the scalar refinement.
+    """
     _validate_common(n, r, kappa)
     if M_Y < 0.0:
         raise ValueError("M_Y must be nonnegative")
@@ -183,12 +190,15 @@ def generic_sensitivity_components(
     # accurate even when the ridge is large and r/s rounds to one.
     s = math.hypot(1.0, r)
     spectral = direct + (core_scale / s) / (s + r)
-    return {
+    bounds = {
         "coupled": coupled,
         "operator": operator,
         "spectral": spectral,
-        "minimum": min(coupled, operator, spectral),
     }
+    if unit_diagonal:
+        bounds["unit_diagonal_scalar"] = delta_n_unit_diagonal_scalar(n, r, M_Y)
+    bounds["minimum"] = min(bounds.values())
+    return bounds
 
 
 def delta_n_generic(
@@ -197,15 +207,53 @@ def delta_n_generic(
     kappa: float,
     M_Y: float = 1.0,
     tolerance: float = 1e-10,
+    *,
+    unit_diagonal: bool = False,
 ) -> float:
-    """Return the smallest of the coupled, operator, and spectral bounds."""
+    """Return the best generic bound, optionally including unit-diagonal sensitivity."""
     return generic_sensitivity_components(
         n=n,
         r=r,
         kappa=kappa,
         M_Y=M_Y,
         tolerance=tolerance,
+        unit_diagonal=unit_diagonal,
     )["minimum"]
+
+
+@lru_cache(maxsize=512)
+def delta_n_unit_diagonal_scalar(n: int, r: float, M_Y: float = 1.0) -> float:
+    """Bound Delta_n(r) by M_Y sqrt(S_n(r^2)) for k(x,x)=1.
+
+    S_n(a) is the infimum over 0 < t < a of
+    [1/(a-t) + (n-1)/(a*(sqrt(1+t)+sqrt(t))^2)]/(1+t).
+    Any evaluated t yields a valid upper bound. The endpoint t=0 is used
+    through its continuous limit. Cache the scalar search across RDP orders.
+    Here t is an auxiliary scalar, independent of the prior-noise parameter eta.
+    """
+    _validate_common(n, r, 0.0)
+    if M_Y < 0.0:
+        raise ValueError("M_Y must be nonnegative")
+    if M_Y == 0.0:
+        return 0.0
+
+    a = r * r
+
+    def squared_bound(fraction: float) -> float:
+        if fraction >= 1.0:
+            return math.inf
+        t = a * fraction
+        root_sum = math.sqrt(1.0 + t) + math.sqrt(t)
+        return (
+            1.0 / (a * (1.0 - fraction))
+            + ((n - 1) / a) / root_sum**2
+        ) / (1.0 + t)
+
+    optimum, _ = _golden_section_minimize(
+        squared_bound, 0.0, 1.0, tolerance=1e-12,
+    )
+    best = min(squared_bound(0.0), squared_bound(0.5), optimum)
+    return M_Y * math.sqrt(best) * (1.0 + 2e-14)
 
 
 def delta_n_rkhs(
@@ -351,6 +399,9 @@ def rdp_bound_components(
 ) -> tuple[float, float]:
     """Return the covariance and mean contributions to the one-draw RDP bound.
 
+    With model='generic', bounded responses and unit diagonal also supply
+    the scalar sensitivity refinement.
+
     Supply ``n`` and ``kappa = inf |k|`` for the unit-diagonal refinements.
     For eta=0, select the response-model refinement with ``model`` and its
     ``M_Y`` or ``rkhs_norm``. The mean is the smallest applicable upper
@@ -389,6 +440,8 @@ def rdp_bound_components(
     alpha_limit = 1.0 + 1.0 / tau if tau > 0.0 else math.inf
     if not (1.0 < alpha < alpha_limit):
         return math.inf, math.inf
+    if unit_tau is not None and model == "generic" and M_Y is not None:
+        sensitivity = min(sensitivity, delta_n_unit_diagonal_scalar(n, r, M_Y))
 
     a = alpha - 1.0
     margin = 1.0 - a * tau
@@ -466,6 +519,7 @@ def _model_sensitivity(
                 kappa=kappa,
                 M_Y=M_Y,
                 tolerance=sensitivity_tolerance,
+                unit_diagonal=True,
             ),
             None,
         )
@@ -639,6 +693,8 @@ def epsilon_for_delta(
             raise ValueError("sensitivity_override must be nonnegative")
         sensitivity = sensitivity_override
         pointwise = 2.0 * M_Y if model == "exp_1d" else None
+    if model == "generic":
+        sensitivity = min(sensitivity, delta_n_unit_diagonal_scalar(n, r, M_Y))
     tau = tau_tilde(n, r, kappa, sigma, eta)
 
     if tau == 0.0 and sensitivity == 0.0:
@@ -731,6 +787,7 @@ __all__ = [
     "delta_n_exp_1d",
     "delta_n_generic",
     "delta_n_rkhs",
+    "delta_n_unit_diagonal_scalar",
     "epsilon_for_delta",
     "generic_sensitivity_components",
     "improved_rdp_to_dp",

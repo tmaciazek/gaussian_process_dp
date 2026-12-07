@@ -70,7 +70,7 @@ python fit_transactions_gp_excursion_london_private_nll.py \
   --M-Y 1.0 \
   --L 1 \
   --out-summary london_gp_summary.json \
-  --no-show --gp-backend mps
+  --no-show --gp-backend mps --centre --norm-aux-bound 2
 ```
 Use --gp-backend cuda for faster calculation on GPU or --gp-backend mps for faster calculation on Apple Metal chip.
 
@@ -87,7 +87,7 @@ python fit_transactions_gp_excursion_london_private_nll_json.py \
   --kernel-block-size 256 \
   --gp-backend mps \
   --no-show \
-  --out-figure london_transactions_gp_minimal_from_json.pdf
+  --centre --norm-aux-bound 2 --out-figure london.pdf
 ```
 
 To reproduce the public-grid baseline, run

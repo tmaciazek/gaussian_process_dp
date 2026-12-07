@@ -1475,7 +1475,7 @@ def main() -> None:
     parser.add_argument(
         "--smooth-path-sigma",
         type=float,
-        default=0.75,
+        default=1.2,
         help=(
             "Gaussian smoothing bandwidth, in path-grid cells, applied to posterior "
             "sample paths before plotting zero-contour boundaries and scoring IoU. Use 0 to disable."

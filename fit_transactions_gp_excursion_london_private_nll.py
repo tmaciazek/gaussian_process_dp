@@ -1304,10 +1304,8 @@ def rank_nll_candidates(
 
 
 def best_nll_group(ranked: pd.DataFrame, top_k: int) -> pd.DataFrame:
-    """Take the first top_k entries from the best rounded-NLL group."""
-    if ranked.empty:
-        return ranked
-    return ranked.loc[ranked["val_nll_rounded"] == ranked.iloc[0]["val_nll_rounded"]].head(top_k)
+    """Take top_k ranked entries, continuing into subsequent rounded-NLL groups."""
+    return ranked.head(top_k)
 
 
 def evaluate_candidates_nll_on_split(
@@ -1695,20 +1693,20 @@ def main() -> None:
     )
     parser.add_argument(
         "--private-ell-grid",
-        default="0.04,0.05,0.10,0.14,0.18,0.24",
+        default="0.05,0.10,0.12,0.14,0.16,0.18,0.2",
         help="Comma-separated private coarse lengthscale grid.",
     )
     parser.add_argument(
         "--private-r-grid",
-        default="5.0,5.2,5.5,5.7,6.0,6.2,6.5,7.0",
+        default="4.,4.5,4.7,4.9,5.0,5.2,5.5,6",
         help="Comma-separated private coarse ridge/noise-ratio grid.",
     )
     parser.add_argument(
         "--private-sigma-grid",
-        default="0.01,0.05,0.08,0.12,0.18,0.27,0.5",
+        default="0.1,0.2,0.4,0.45,0.5,0.55,0.6",
         help="Comma-separated private coarse posterior-scale grid.",
     )
-    parser.add_argument("--private-top-k", type=int, default=3, help="Maximum refinement anchors in the best rounded-NLL group below the epsilon budget.")
+    parser.add_argument("--private-top-k", type=int, default=3, help="Number of refinement anchors, filling from successive rounded-NLL groups below the epsilon budget.")
     parser.add_argument("--out-private-gridsearch", default="london_transactions_gp_private_gridsearch_norm.csv")
     parser.add_argument("--out-private-coarse-gridsearch", default="london_transactions_gp_private_coarse_gridsearch_norm.csv")
     parser.add_argument("--out-private-C-search", default="london_transactions_gp_private_C_search_norm.csv")

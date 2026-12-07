@@ -46,6 +46,11 @@ Then, to reproduce the corresponding column of Table 4 in Appendix D run
 ```
 python summarise_fixed_2d_excursion_hyperparams_nll.py --n-data 1000 --n-worlds 100 --nsr 0.5
 ```
+To reproduce the DP-SVGP baseline, run:
+```
+python run_honkela_melkas_exp2d.py \
+  --inducing-grid-size 5 --n-train 1000 --nsr 1
+```
 
 ## London Property Sales Experiment
 First download the [Price Paid Data](https://www.gov.uk/government/statistical-data-sets/price-paid-data-downloads) from 2018 and 2017. Then, download the [postcode lookup table](https://geoportal.statistics.gov.uk/datasets/6fff67d204fd4f339591ed667a6e3642/about). If the property sales data is `pp-2017.csv` and the postcode lookup table is in the file `NSPL.csv`. This can be downloaded by running

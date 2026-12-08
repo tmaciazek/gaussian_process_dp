@@ -27,29 +27,29 @@ python gridsearch_1Dexp_excursion_set_nll_norm.py \
     --n-pairs 100 \
     --ell-true 1.0 \
     --n-posterior-draws 50 \
-    --epsilon-threshold 9 \
+    --epsilon-threshold 5 \
     --epsilon-delta 0.001 \
     --n-train 400 --norm-aux-bound 2 \
     --nsr 0.1
 ```
 To reproduce the DP-SVGP baselines, run
 ```
-python run_honkela_melkas_exp1d.py --calibrate dp-svgp --n-inducing 10 --n-train 400 --n-public 100 --out dp_tuned.json --nsr 0.5
+python run_honkela_melkas_exp1d_norm.py --calibrate dp-svgp --n-inducing 10 --n-train 400 --n-public 100 --out dp_tuned.json --epsilon 5 --nsr 0.5
 ```
 
 ## 2D Excursion Set Experiments
 To recreate the 2D excurion set results at the desired NSR just change `--nsr` below.
 ```
-python run_2d_excursion_gp_private_sigmoid_smoothed_nll.py --n-data 1000 --nsr 0.5
+python run_2d_excursion_gp_private_sigmoid_smoothed_nll.py --n-data 1000  --epsilon0 5 --nsr 0.5
 ```
 Then, to reproduce the corresponding column of Table 4 in Appendix D run 
 ```
-python summarise_fixed_2d_excursion_hyperparams_nll.py --n-data 1000 --n-worlds 100 --nsr 0.5
+python summarise_fixed_2d_excursion_hyperparams_nll.py --n-data 1000 --n-worlds 100  --epsilon0 5 --nsr 0.5
 ```
 To reproduce the DP-SVGP baseline, run:
 ```
 python run_honkela_melkas_exp2d.py \
-  --inducing-grid-size 5 --n-train 1000 --nsr 1
+  --inducing-grid-size 5 --n-train 1000 --epsilon 5 --nsr 1
 ```
 
 ## London Property Sales Experiment

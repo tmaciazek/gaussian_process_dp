@@ -23,9 +23,9 @@ Kernels are `exponential` and `squared-exponential`.
 ## 1D Excursion Set Experiments
 To recreate the 1D excursion set results at the desired NSR just change `--nsr` below. 
 ```
-python gridsearch_1Dexp_excursion_set_nll_norm.py \
+python excursion_exp_1D.py \
     --n-pairs 100 \
-    --ell-true 0.25 \
+    --ell-true 1.0 \
     --n-posterior-draws 50 \
     --epsilon-threshold 5 \
     --epsilon-delta 0.001 \

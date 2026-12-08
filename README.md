@@ -25,7 +25,7 @@ To recreate the 1D excursion set results at the desired NSR just change `--nsr` 
 ```
 python gridsearch_1Dexp_excursion_set_nll_norm.py \
     --n-pairs 100 \
-    --ell-true 1.0 \
+    --ell-true 0.25 \
     --n-posterior-draws 50 \
     --epsilon-threshold 5 \
     --epsilon-delta 0.001 \
@@ -34,7 +34,7 @@ python gridsearch_1Dexp_excursion_set_nll_norm.py \
 ```
 To reproduce the DP-SVGP baselines, run
 ```
-python run_honkela_melkas_exp1d_norm.py --calibrate dp-svgp --n-inducing 10 --n-train 400 --n-public 100 --out dp_tuned.json --epsilon 5 --nsr 0.5
+python run_honkela_melkas_exp1d_norm.py --calibrate dp-svgp --n-inducing 15 --n-train 400 --out dp_tuned.json --epsilon 5 --nsr 0.5
 ```
 
 ## 2D Excursion Set Experiments

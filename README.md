@@ -23,13 +23,13 @@ Kernels are `exponential` and `squared-exponential`.
 ## 1D Excursion Set Experiments
 To recreate the 1D excursion set results at the desired NSR just change `--nsr` below. 
 ```
-python gridsearch_1Dexp_excursion_set_nll.py \
+python gridsearch_1Dexp_excursion_set_nll_norm.py \
     --n-pairs 100 \
     --ell-true 1.0 \
     --n-posterior-draws 50 \
     --epsilon-threshold 9 \
     --epsilon-delta 0.001 \
-    --n-train 400 \
+    --n-train 400 --norm-aux-bound 2 \
     --nsr 0.1
 ```
 To reproduce the DP-SVGP baselines, run

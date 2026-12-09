@@ -52,7 +52,9 @@ python run_honkela_melkas_exp2d.py \
   --inducing-grid-size 5 --n-train 1000 --epsilon 5 --nsr 1
 ```
 
-## London Property Sales Experiment
+## End-to-End Private Posterior Sampling: London Property Sales Experiment
+Go to [end_to_end_london](/end_to_end_london).
+
 First download the [Price Paid Data](https://www.gov.uk/government/statistical-data-sets/price-paid-data-downloads) from 2018 and 2017. Then, download the [postcode lookup table](https://geoportal.statistics.gov.uk/datasets/6fff67d204fd4f339591ed667a6e3642/about). If the property sales data is `pp-2017.csv` and the postcode lookup table is in the file `NSPL.csv`. This can be downloaded by running
 ```
 chmod +x download_price_paid_and_postcodes.sh

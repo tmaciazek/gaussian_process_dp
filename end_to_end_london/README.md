@@ -5,36 +5,44 @@ First download the [Price Paid Data](https://www.gov.uk/government/statistical-d
 chmod +x download_price_paid_and_postcodes.sh
 ./download_price_paid_and_postcodes.sh
 ```
-(Optional) To fit the GP hyperparameters run:
+To publicly calibrate the covariate bounds using public 2017 data run:
 ```
-python fit_transactions_gp_excursion_london_private_nll.py \
-  --ppd pp-2017.csv \
-  --postcode-lookup NSPL.csv \
-  --threshold 13.0 \
-  --gridsize 100 \
-  --mincnt 1 \
-  --epsilon0 9 \
-  --M-Y 1.0 \
-  --L 1 \
-  --out-summary london_gp_summary.json \
-  --no-show --gp-backend mps --centre --norm-aux-bound 2
+python public_calibration_london.py --ppd pp-2017.csv --postcode-lookup NSPL.csv
+```
+To fit the non-private GP baseline hyperparameters run:
+```
+python london_gp_minibatch_sgd.py \
+    --ppd pp-2018.csv \
+    --postcode-lookup NSPL.csv \
+    --epochs 2 \
+    --batch-size 256 \
+    --learning-rate 0.1 \
+    --ell 0.2 \
+    --sigma 0.5 \
+    --r 1.0 --device mps --no-progress --clip-norm 10 --print-step-loss --noise-sd 0.
 ```
 Use --gp-backend cuda for faster calculation on GPU or --gp-backend mps for faster calculation on Apple Metal chip.
 
-Saved parameters are already provided. Apply those hyperparameters to find the excursion set for 2018 data as follows:
+To privately tune the hyperparameters on the private 2018 data run:
 ```
-python fit_transactions_gp_excursion_london_private_nll_json.py \
-  --ppd pp-2018.csv \
-  --postcode-lookup NSPL.csv \
-  --hyperparams-json london_gp_summary.json \
-  --n-sample-paths 2 \
-  --path-grid-size 100 \
-  --path-seed 0 \
-  --gp-backend mps \
-  --no-show \
-  --centre --norm-aux-bound 2 --out-figure london.pdf
+python london_gp_minibatch_dp_sgd.py \
+  --ppd pp-2018.csv --postcode-lookup NSPL.csv \
+  --public-calibration-json public_calibration_data.json \
+  --epsilon0 9 --region-margin 1. \
+  --steps 55 --batch-size 256 --grad-clip 1  --grad-noise-sd 1.12 \
+  --M-aux 2 --epsilon-1 0.01 \
+  --min-ell 0.05 --max-ell 0.5 --min-r 3 --max-r 10 \
+  --min-sigma 0.1 --max-sigma 1 \
+  --ell 0.2 --r 8 --sigma 0.5 --out london_dp_sgd.json --learning-rate 0.1 --threshold 13.12 --report-every 1 --all-train
 ```
-
+To plot the resulting maps run:
+```
+python plot_london_excursion.py \
+    --ppd pp-2018.csv \
+    --postcode-lookup NSPL.csv \
+    --gp-backend mps \
+    --n-sample-paths 2 --seed 2
+```
 To reproduce the public-grid baseline, run
 ```
 python plot_london_dp_transaction_sums.py \

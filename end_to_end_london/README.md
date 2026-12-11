@@ -21,7 +21,7 @@ python london_gp_minibatch_sgd.py \
     --sigma 0.5 \
     --r 1.0 --device mps --no-progress --clip-norm 10 --print-step-loss --noise-sd 0.
 ```
-Use --gp-backend cuda for faster calculation on GPU or --gp-backend mps for faster calculation on Apple Metal chip.
+Use --device cuda for faster calculation on GPU or --device mps for faster calculation on Apple Metal chip.
 
 To privately tune the hyperparameters on the private 2018 data run:
 ```

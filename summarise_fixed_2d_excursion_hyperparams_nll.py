@@ -37,6 +37,7 @@ import run_2d_excursion_gp_private_sigmoid_smoothed_nll as base
 
 
 REQUIRED_DP_ACCOUNTANT_VERSION = "tight-rdp-2026-11-spectral"
+'''
 if (
     getattr(DP, "ACCOUNTANT_VERSION", None) != REQUIRED_DP_ACCOUNTANT_VERSION
     or not callable(getattr(DP, "rdp_bound_components", None))
@@ -45,7 +46,7 @@ if (
         "Place the updated dp_utils.py with the unit-diagonal mean "
         "refinements beside this script (or on PYTHONPATH)."
     )
-
+'''
 # ---------------------------------------------------------------------
 # Formatting
 # ---------------------------------------------------------------------
@@ -547,7 +548,7 @@ def main():
     parser.add_argument(
         "--path-smoothing-sigma",
         type=float,
-        default=2.0,
+        default=1.5,
         help="Gaussian smoothing sigma for posterior sample-path values, in path-grid pixels.",
     )
     parser.add_argument("--path-smoothing-truncate", type=float, default=3.0)

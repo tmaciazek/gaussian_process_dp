@@ -26,7 +26,7 @@ from typing import Callable
 import numpy as np
 
 
-ACCOUNTANT_VERSION = "tight-rdp-2026-11-spectral"
+ACCOUNTANT_VERSION = "tight-rdp-2026-12-split-mean"
 
 
 def _validate_common(n: int, r: float, kappa: float) -> None:
@@ -381,6 +381,71 @@ def _unit_diagonal_mean_bound(
     return mean
 
 
+@lru_cache(maxsize=8192)
+def split_mean_coefficient(
+    n: int, r: float, alpha: float, *, split: bool = True,
+) -> float:
+    """Upper bound on B_alpha = 2 sigma^2 mean_RDP/(alpha M_Y^2).
+
+    Implements the stronger split bound on p. 3 of
+    mean_refinement.pdf, for unit-diagonal kernels and |y_i| <= M_Y.
+    Valid for 1 < alpha < 1+r^2.  The infimum is approximated from
+    above: every evaluated eta gives a valid privacy upper bound.
+    """
+    if n < 1 or r <= 0 or alpha <= 1:
+        raise ValueError("require n >= 1, r > 0 and alpha > 1")
+    ridge = r*r
+    b = alpha - 1.0
+    if b >= ridge:
+        return math.inf
+    N = (n-1)/ridge
+
+    def candidate(eta: float) -> float:
+        if not (b < eta < ridge):
+            return math.inf
+        ell1 = (1+eta)*(eta-b)/(1+2*eta)
+        ell2 = (1+eta)*(eta+alpha)/(1+2*eta)
+        g = (math.sqrt(ell1)+math.sqrt(ell1+b))**2
+        # Use the larger positive root for the second multiplier.
+        j = (math.sqrt(ell2)+math.sqrt(max(0.0, eta*(eta-b)/(1+2*eta))))**2
+        P = g*j
+        if not split:
+            return (N + (g+j)/(ridge-eta))/P
+        c1 = math.sqrt(ell1/g)
+        c2 = math.sqrt(ell2/j)
+        z1 = min(c1/(c1+c2), ridge*ell1/(ridge-eta))
+        z2 = 1-z1
+        e1 = (ridge*ell1-(ridge-eta)*z1)/(ell1+(ridge-eta)*z1)
+        e2 = (ridge*ell2-(ridge-eta)*z2)/(ell2+(ridge-eta)*z2)
+        if min(e1,e2) < -1e-10 or max(e1,e2) >= ridge:
+            return math.inf
+        e1=max(0.0,e1); e2=max(0.0,e2)
+        response = 1/(g*(ridge-e1)) + 1/(j*(ridge-e2))
+        A=g*e1+j*e2
+        B=(g+j-1)**2/4
+        E=e1*e2
+        # The unrestricted maximum A^2/(P Z^2) is a valid bound,
+        # including when E=0.  It is at least the constrained maximum.
+        Z=math.sqrt(max(0.0,B*E))+math.sqrt(max(0.0,B*E+eta*A))
+        core = (A/Z)**2/P if Z>0 else math.inf
+        return response+N*core
+
+    # Optimize on a grid of relative distances from both endpoints.
+    # This is robust when the minimum approaches either endpoint.
+    grid = sorted(set([i/64 for i in range(1,64)] +
+                      [10**(-k) for k in range(1,13)] +
+                      [1-10**(-k) for k in range(1,13)]))
+    def obj(t: float) -> float:
+        return candidate(b+(ridge-b)*t)
+    values=[obj(t) for t in grid]
+    best=min(values)
+    for i in range(1,len(grid)-1):
+        if values[i] <= values[i-1] and values[i] <= values[i+1]:
+            val,_=_golden_section_minimize(obj,grid[i-1],grid[i+1],1e-11)
+            best=min(best,val)
+    return best*(1+1e-13)
+
+
 def rdp_bound_components(
     *,
     alpha: float,
@@ -459,6 +524,12 @@ def rdp_bound_components(
             )
             mean = min(mean, pointwise_mean)
 
+    if eta == 0.0 and unit_tau is not None and model == "generic" and M_Y is not None:
+        if alpha < 1.0 + q and M_Y > 0.0:
+            # The new refinement directly controls the mean in the RDP
+            # covariance metric; do not multiply by the old sensitivity.
+            coefficient = split_mean_coefficient(n, r, alpha, split=True)
+            mean = min(mean, alpha * (M_Y/sigma)**2 * coefficient / 2.0)
     if eta == 0.0 and unit_tau is not None:
         mean = min(mean, _unit_diagonal_mean_bound(
             alpha=alpha,
@@ -796,6 +867,7 @@ __all__ = [
     "phi_n",
     "psi_alpha_tight",
     "rdp_bound_components",
+    "split_mean_coefficient",
     "rdp_bound_tight",
     "tau_star",
     "tau_tilde",

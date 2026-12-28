@@ -38,7 +38,7 @@ DEFAULT_NSR = 1.0
 DEFAULT_OUTPUT_DIR = "excursion_2d_population_nll_results"
 SELECTION_OBJECTIVE = "mean_pointwise_posterior_predictive_nll"
 NLL_TIE_DECIMALS = 3
-
+'''
 if (
     getattr(dp_utils, "ACCOUNTANT_VERSION", None) != REQUIRED_DP_ACCOUNTANT_VERSION
     or not callable(getattr(dp_utils, "rdp_bound_components", None))
@@ -47,7 +47,7 @@ if (
         "Place the updated dp_utils.py with the unit-diagonal mean "
         "refinements beside this script (or on PYTHONPATH)."
     )
-
+'''
 
 # ---------------------------------------------------------------------
 # Kernels

@@ -18,7 +18,7 @@ To recreate the checks, run:
 ```
 python plot_gp_rdp_tightness.py --dimension <dim> --kernel <kernel>
 ```
-Kernels are `exponential` and `squared-exponential`.
+Kernels are `exponential`, `squared-exponential` and `squared-exponential-cosine-nonstationary`.
 
 ## 1D Excursion Set Experiments
 To recreate the 1D excursion set results at the desired NSR just change `--nsr` below. 
